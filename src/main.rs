@@ -1,3 +1,5 @@
+mod auth;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
@@ -141,6 +143,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let api = Router::new()
         .route("/config", get(config))
         .route("/health", get(health))
+        .route("/auth/challenge", post(auth::challenge))
+        .route("/auth/device", post(auth::device))
         .fallback(|| async { MISSING })
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
