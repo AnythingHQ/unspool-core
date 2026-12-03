@@ -1,5 +1,6 @@
 mod auth;
 mod pairing;
+mod signal;
 
 use axum::{
     Json, Router,
@@ -14,9 +15,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
+    collections::HashMap,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::RwLock;
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 #[derive(Clone)]
@@ -26,6 +29,7 @@ struct Config {
     db: PgPool,
     origin: String,
     stun: Option<String>,
+    sockets: RwLock<HashMap<String, signal::Client>>,
 }
 
 #[derive(Debug)]
@@ -140,7 +144,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .connect(&std::env::var("DATABASE_URL")?)
         .await?;
     sqlx::migrate!().run(&db).await?;
-    let app = App(Arc::new(Config { db, origin, stun }));
+    let app = App(Arc::new(Config {
+        db,
+        origin,
+        stun,
+        sockets: RwLock::new(HashMap::new()),
+    }));
     let api = Router::new()
         .route("/config", get(config))
         .route("/health", get(health))
@@ -151,6 +160,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/pairs/claim", post(pairing::claim))
         .route("/pairs/{id}", get(pairing::get))
         .route("/pairs/{id}/approve", post(pairing::approve))
+        .route("/signal", get(signal::upgrade))
         .fallback(|| async { MISSING })
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
