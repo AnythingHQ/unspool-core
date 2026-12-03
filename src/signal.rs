@@ -252,3 +252,24 @@ fn direct_sdp(sdp: &str) -> bool {
     }
     media == 1
 }
+
+#[cfg(test)]
+mod tests {
+    use super::direct_sdp;
+
+    #[test]
+    fn allows_only_direct_data_candidates() {
+        let base = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        for kind in ["host", "srflx", "prflx"] {
+            assert!(direct_sdp(&format!(
+                "{base}a=candidate:0 1 udp 1 192.0.2.1 5000 typ {kind}\r\n"
+            )));
+        }
+        assert!(!direct_sdp(&format!(
+            "{base}a=candidate:0 1 udp 1 192.0.2.1 5000 typ relay\r\n"
+        )));
+        assert!(!direct_sdp(&format!(
+            "{base}m=video 1 UDP/TLS/RTP/SAVPF 99\r\n"
+        )));
+    }
+}
