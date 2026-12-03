@@ -194,3 +194,83 @@ pub(super) async fn approve(
         .await?;
     Ok(Json(find(&app, &id).await?))
 }
+
+pub(super) async fn revoke(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let (device, _) = auth::active_device(&app, &headers).await?;
+    let pair = find(&app, &id).await?;
+    if !pair.permits(&device) {
+        return Err(MISSING);
+    }
+    sqlx::query("UPDATE pairs SET revoked=true WHERE id=$1")
+        .bind(&id)
+        .execute(&app.0.db)
+        .await?;
+    signal::notify_revoked(&app, &pair).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RevokeAccount {
+    id: String,
+}
+
+pub(super) async fn revoke_account(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode> {
+    let root = auth::root(&app, &headers, "/v1/pairs/revoke-account", &body).await?;
+    let request: RevokeAccount = serde_json::from_slice(&body).map_err(|_| BAD)?;
+    let pair = find(&app, &request.id).await?;
+    if pair.root.as_deref() != Some(&root) {
+        return Err(MISSING);
+    }
+    sqlx::query("UPDATE pairs SET revoked=true WHERE id=$1")
+        .bind(&pair.id)
+        .execute(&app.0.db)
+        .await?;
+    signal::notify_revoked(&app, &pair).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn list_account(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Vec<Pair>>> {
+    let root = auth::root(&app, &headers, "/v1/pairs/account", &body).await?;
+    let rows = sqlx::query_as::<_, Pair>(
+        "SELECT * FROM pairs WHERE root=$1 AND active AND NOT revoked ORDER BY expires DESC LIMIT 100",
+    ).bind(root).fetch_all(&app.0.db).await?;
+    Ok(Json(rows))
+}
+
+pub(super) async fn delete_account(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode> {
+    let root = auth::root(&app, &headers, "/v1/auth/delete-account", &body).await?;
+    let mut transaction = app.0.db.begin().await?;
+    sqlx::query("SELECT root FROM accounts WHERE root=$1 FOR UPDATE")
+        .bind(&root)
+        .execute(&mut *transaction)
+        .await?;
+    let removed = sqlx::query_as::<_, Pair>("DELETE FROM pairs WHERE root=$1 RETURNING *")
+        .bind(&root)
+        .fetch_all(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM accounts WHERE root=$1")
+        .bind(root)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    for pair in removed {
+        signal::notify_revoked(&app, &pair).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

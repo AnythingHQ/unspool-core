@@ -218,6 +218,17 @@ async fn handle(
     Ok(())
 }
 
+pub(super) async fn notify_revoked(app: &App, pair: &pairing::Pair) {
+    let sockets = app.0.sockets.read().await;
+    for device in std::iter::once(&pair.mac).chain(pair.phone.iter()) {
+        if let Some(client) = sockets.get(device) {
+            let _ = client
+                .send
+                .try_send(json!({"type":"revoked","pair":pair.id}).to_string());
+        }
+    }
+}
+
 fn direct_sdp(sdp: &str) -> bool {
     if sdp.len() > 14_000 || !sdp.starts_with("v=0") {
         return false;
