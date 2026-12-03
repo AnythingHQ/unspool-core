@@ -1,7 +1,10 @@
 use super::*;
-use axum::http::HeaderMap;
+use axum::{body::Bytes, http::HeaderMap};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use secp256k1::{Secp256k1, XOnlyPublicKey, schnorr};
 use serde::Deserialize;
+use std::str::FromStr;
 
 pub(super) fn valid_device_signature(key: &str, message: &str, signature: &str) -> bool {
     if !hex_len(key, 65) || !hex_len(signature, 64) {
@@ -110,4 +113,82 @@ pub(super) async fn active_device(app: &App, headers: &HeaderMap) -> Result<(Str
     .await?
     .ok_or(AUTH)?;
     Ok((device, token))
+}
+
+#[derive(Deserialize)]
+struct Event {
+    id: String,
+    pubkey: String,
+    created_at: i64,
+    kind: i64,
+    tags: Vec<Vec<String>>,
+    content: String,
+    sig: String,
+}
+
+pub(super) async fn root(
+    app: &App,
+    headers: &HeaderMap,
+    path: &str,
+    body: &[u8],
+) -> Result<String> {
+    let event = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Nostr "))
+        .ok_or(AUTH)?;
+    let decoded = STANDARD.decode(event).map_err(|_| AUTH)?;
+    let event: Event = serde_json::from_slice(&decoded).map_err(|_| AUTH)?;
+    let absolute = format!("{}{path}", app.0.origin);
+    let required = [
+        ["u".into(), absolute],
+        ["method".into(), "POST".into()],
+        ["payload".into(), digest(body)],
+    ];
+    if !hex_len(&event.pubkey, 32)
+        || event.kind != 27235
+        || event.created_at.abs_diff(now()) > 60
+        || !event.content.is_empty()
+        || event.tags.len() != required.len()
+        || required
+            .iter()
+            .any(|tag| !event.tags.iter().any(|entry| entry == tag))
+    {
+        return Err(AUTH);
+    }
+    let canonical = serde_json::to_vec(&json!([
+        0,
+        event.pubkey,
+        event.created_at,
+        event.kind,
+        event.tags,
+        event.content
+    ]))
+    .map_err(|_| AUTH)?;
+    let hash: [u8; 32] = Sha256::digest(canonical).into();
+    if hex::encode(hash) != event.id {
+        return Err(AUTH);
+    }
+    let public_key = XOnlyPublicKey::from_str(&event.pubkey).map_err(|_| AUTH)?;
+    let signature = schnorr::Signature::from_str(&event.sig).map_err(|_| AUTH)?;
+    Secp256k1::verification_only()
+        .verify_schnorr(&signature, &hash, &public_key)
+        .map_err(|_| AUTH)?;
+    let body: Nonce = serde_json::from_slice(body).map_err(|_| BAD)?;
+    consume(app, &body.nonce).await?;
+    Ok(event.pubkey)
+}
+
+pub(super) async fn account(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>> {
+    active_device(&app, &headers).await?;
+    let root = root(&app, &headers, "/v1/auth/account", &body).await?;
+    sqlx::query("INSERT INTO accounts VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(&root)
+        .execute(&app.0.db)
+        .await?;
+    Ok(Json(json!({"root": root})))
 }

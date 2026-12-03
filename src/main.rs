@@ -145,6 +145,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health))
         .route("/auth/challenge", post(auth::challenge))
         .route("/auth/device", post(auth::device))
+        .route("/auth/account", post(auth::account))
         .fallback(|| async { MISSING })
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
