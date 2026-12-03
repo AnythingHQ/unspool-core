@@ -117,6 +117,32 @@ async fn health(State(app): State<App>) -> Result<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn expire(app: App) {
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    loop {
+        interval.tick().await;
+        for query in [
+            "DELETE FROM challenges WHERE expires < $1",
+            "DELETE FROM sessions WHERE expires < $1",
+            "DELETE FROM pairs WHERE (NOT active OR revoked) AND expires < $1",
+            "DELETE FROM devices d WHERE d.created_at < ($1 - 7200)
+             AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.device=d.id)
+             AND NOT EXISTS (SELECT 1 FROM pairs p WHERE p.mac=d.id OR p.phone=d.id)",
+            "DELETE FROM google_flows WHERE expires < $1",
+            "DELETE FROM recovery_tickets WHERE expires < $1",
+        ] {
+            if sqlx::query(query)
+                .bind(now())
+                .execute(&app.0.db)
+                .await
+                .is_err()
+            {
+                eprintln!("Expiry cleanup failed");
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let origin = std::env::var("UNSPOOL_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".into());
@@ -154,6 +180,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         google,
         sockets: RwLock::new(HashMap::new()),
     }));
+    tokio::spawn(expire(app.clone()));
     let api = Router::new()
         .route("/config", get(config))
         .route("/health", get(health))
