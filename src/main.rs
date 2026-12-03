@@ -1,4 +1,5 @@
 mod auth;
+mod pairing;
 
 use axum::{
     Json, Router,
@@ -146,6 +147,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/auth/challenge", post(auth::challenge))
         .route("/auth/device", post(auth::device))
         .route("/auth/account", post(auth::account))
+        .route("/pairs", get(pairing::list).post(pairing::create))
+        .route("/pairs/claim", post(pairing::claim))
+        .route("/pairs/{id}", get(pairing::get))
         .fallback(|| async { MISSING })
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
