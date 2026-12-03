@@ -1,5 +1,6 @@
 mod auth;
 mod pairing;
+mod recovery;
 mod signal;
 
 use axum::{
@@ -29,6 +30,7 @@ struct Config {
     db: PgPool,
     origin: String,
     stun: Option<String>,
+    google: Option<recovery::Google>,
     sockets: RwLock<HashMap<String, signal::Client>>,
 }
 
@@ -107,7 +109,7 @@ async fn origin_guard(State(app): State<App>, req: Request, next: Next) -> Respo
 }
 
 async fn config(State(app): State<App>) -> Json<serde_json::Value> {
-    Json(json!({"stun": app.0.stun, "google": false}))
+    Json(json!({"stun": app.0.stun, "google": app.0.google.is_some()}))
 }
 
 async fn health(State(app): State<App>) -> Result<StatusCode> {
@@ -144,10 +146,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .connect(&std::env::var("DATABASE_URL")?)
         .await?;
     sqlx::migrate!().run(&db).await?;
+    let google = recovery::Google::from_env(&origin)?;
     let app = App(Arc::new(Config {
         db,
         origin,
         stun,
+        google,
         sockets: RwLock::new(HashMap::new()),
     }));
     let api = Router::new()
@@ -165,6 +169,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/pairs/revoke-account", post(pairing::revoke_account))
         .route("/pairs/account", post(pairing::list_account))
         .route("/signal", get(signal::upgrade))
+        .route("/recovery/link", post(recovery::link))
+        .route("/recovery/start", post(recovery::start))
+        .route("/recovery/callback", get(recovery::callback))
+        .route("/recovery/backup", post(recovery::backup))
+        .route("/recovery/unlink", post(recovery::unlink))
         .fallback(|| async { MISSING })
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
