@@ -152,3 +152,45 @@ pub(super) async fn get(
     }
     Ok(Json(pair))
 }
+
+#[derive(Deserialize)]
+pub(super) struct Approval {
+    signature: String,
+}
+
+pub(super) async fn approve(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<Approval>,
+) -> Result<Json<Pair>> {
+    let (device, _) = auth::active_device(&app, &headers).await?;
+    let pair = find(&app, &id).await?;
+    if !pair.permits(&device) || pair.revoked || pair.expires < now() {
+        return Err(MISSING);
+    }
+    let transcript = pair.transcript.ok_or(CONFLICT)?;
+    let key = sqlx::query_scalar::<_, String>("SELECT public_key FROM devices WHERE id = $1")
+        .bind(&device)
+        .fetch_one(&app.0.db)
+        .await?;
+    if !auth::valid_device_signature(
+        &key,
+        &format!("unspool pair v1\n{transcript}"),
+        &input.signature,
+    ) {
+        return Err(AUTH);
+    }
+    let query = if device == pair.mac {
+        "UPDATE pairs SET mac_signature=COALESCE(mac_signature,$1), active=(phone_signature IS NOT NULL) WHERE id=$2 AND NOT revoked AND expires >= $3"
+    } else {
+        "UPDATE pairs SET phone_signature=COALESCE(phone_signature,$1), active=(mac_signature IS NOT NULL) WHERE id=$2 AND NOT revoked AND expires >= $3"
+    };
+    sqlx::query(query)
+        .bind(input.signature)
+        .bind(&id)
+        .bind(now())
+        .execute(&app.0.db)
+        .await?;
+    Ok(Json(find(&app, &id).await?))
+}

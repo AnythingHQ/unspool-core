@@ -150,6 +150,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/pairs", get(pairing::list).post(pairing::create))
         .route("/pairs/claim", post(pairing::claim))
         .route("/pairs/{id}", get(pairing::get))
+        .route("/pairs/{id}/approve", post(pairing::approve))
         .fallback(|| async { MISSING })
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(SetResponseHeaderLayer::overriding(
