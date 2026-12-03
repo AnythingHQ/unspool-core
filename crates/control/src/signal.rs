@@ -6,7 +6,9 @@ use axum::{
 use tokio::sync::mpsc;
 use unspool_proto::{
     device,
-    signal::{ClientMessage, Description, Kind, LEASE_SECONDS, MAX_PAYLOAD, Route, ServerMessage},
+    signal::{
+        ClientMessage, Description, Kind, LEASE_SECONDS, MAX_PAYLOAD, Policy, Route, ServerMessage,
+    },
 };
 
 pub(super) struct Client {
@@ -170,6 +172,11 @@ async fn handle(
                 from: device,
                 to: peer,
                 kind,
+                policy: if app.0.turn.is_some() {
+                    Policy::AllowRelay
+                } else {
+                    Policy::Direct
+                },
             };
             if !Description::decode(&payload).is_some_and(|d| d.matches(route, now() * 1000)) {
                 return Err(BAD);

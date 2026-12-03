@@ -1,6 +1,8 @@
 pub mod device;
+pub mod ice;
 pub mod nostr;
 pub mod pairing;
+pub mod quality;
 pub mod signal;
 
 use sha2::{Digest, Sha256};

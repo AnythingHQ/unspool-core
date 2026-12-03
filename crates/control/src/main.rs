@@ -1,4 +1,5 @@
 mod auth;
+mod ice;
 mod limit;
 mod pairing;
 mod recovery;
@@ -35,6 +36,7 @@ struct Config {
     db: PgPool,
     origin: String,
     stun: Option<String>,
+    turn: Option<ice::Turn>,
     google: Option<recovery::Google>,
     sockets: RwLock<HashMap<String, signal::Client>>,
     limiter: limit::Limiter,
@@ -56,6 +58,7 @@ impl Config {
             db,
             origin,
             stun,
+            turn: None,
             google,
             sockets: RwLock::new(HashMap::new()),
             limiter: limit::Limiter::default(),
@@ -203,7 +206,11 @@ async fn access_log(req: Request, next: Next) -> Response {
 }
 
 async fn config(State(app): State<App>) -> Json<serde_json::Value> {
-    Json(json!({"stun": app.0.stun, "google": app.0.google.is_some()}))
+    Json(json!({
+        "stun": app.0.stun,
+        "turn": app.0.turn.is_some(),
+        "google": app.0.google.is_some()
+    }))
 }
 
 async fn health(State(app): State<App>) -> Result<StatusCode> {
@@ -247,11 +254,7 @@ fn validate_origin(origin: &str) -> std::result::Result<(), &'static str> {
 }
 
 fn validate_stun(value: &str) -> std::result::Result<(), &'static str> {
-    if !(value.starts_with("stun:") || value.starts_with("stuns:"))
-        || value
-            .chars()
-            .any(|character| character.is_whitespace() || character == ',')
-    {
+    if !unspool_proto::ice::stun_url(value) {
         return Err("UNSPOOL_STUN must be one STUN URL");
     }
     Ok(())
@@ -272,6 +275,8 @@ fn api(app: &App) -> Router<App> {
     Router::new()
         .route("/config", get(config))
         .route("/health", get(health))
+        .route("/ice", get(ice::config))
+        .route("/connections", post(ice::report))
         .route("/auth/challenge", post(auth::challenge))
         .route("/auth/device", post(auth::device))
         .route("/auth/account", post(auth::account))
@@ -367,13 +372,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .await?;
     sqlx::migrate!().run(&db).await?;
     let google = recovery::Google::from_env(&origin)?;
-    let app = App(Arc::new(Config::new(db, origin, stun, google, trust_proxy)));
+    let mut config = Config::new(db, origin, stun, google, trust_proxy);
+    config.turn = ice::Turn::from_env()?;
+    let relay = config.turn.is_some();
+    let app = App(Arc::new(config));
     tokio::spawn(expire(app.clone()));
     let web = std::env::var("UNSPOOL_WEB").unwrap_or_else(|_| "../../web/dist".into());
     let router = router(app.clone(), &web, csp);
     let bind = std::env::var("UNSPOOL_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!(%bind, trust_proxy, "unspool listening");
+    tracing::info!(%bind, trust_proxy, relay, "unspool listening");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),

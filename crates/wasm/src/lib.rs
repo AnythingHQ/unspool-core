@@ -1,7 +1,8 @@
 use unspool_proto::{
     device, nostr,
     pairing::Transcript,
-    signal::{self, Description, Kind, Route},
+    quality::{self, Path, Quality},
+    signal::{self, Description, Kind, Policy, Route},
 };
 use wasm_bindgen::prelude::*;
 
@@ -30,9 +31,42 @@ pub fn verify_device(public_key: &str, message: &str, signature: &str) -> bool {
     device::verify(public_key, message, signature)
 }
 
-#[wasm_bindgen(js_name = directSdp)]
-pub fn direct_sdp(sdp: &str) -> bool {
-    signal::direct_sdp(sdp)
+fn policy(allow_relay: bool) -> Policy {
+    if allow_relay {
+        Policy::AllowRelay
+    } else {
+        Policy::Direct
+    }
+}
+
+#[wasm_bindgen(js_name = sdpAllowed)]
+pub fn sdp_allowed(sdp: &str, allow_relay: bool) -> bool {
+    signal::sdp_allowed(sdp, policy(allow_relay))
+}
+
+#[wasm_bindgen(js_name = candidatePath)]
+pub fn candidate_path(candidate_type: &str) -> Option<String> {
+    Path::from_candidate_type(candidate_type).map(|path| {
+        match path {
+            Path::Lan => "lan",
+            Path::Direct => "direct",
+            Path::Relay => "relay",
+        }
+        .into()
+    })
+}
+
+#[wasm_bindgen(js_name = connectionQuality)]
+pub fn connection_quality(candidate_type: &str, setup_ms: u32) -> Option<String> {
+    let path = Path::from_candidate_type(candidate_type)?;
+    Some(
+        match quality::classify(path, setup_ms) {
+            Quality::Good => "good",
+            Quality::Slow => "slow",
+            Quality::Relayed => "relayed",
+        }
+        .into(),
+    )
 }
 
 #[wasm_bindgen(js_name = descriptionMatches)]
@@ -43,6 +77,7 @@ pub fn description_matches(
     to: &str,
     kind: &str,
     now_ms: f64,
+    allow_relay: bool,
 ) -> bool {
     let kind = match kind {
         "offer" => Kind::Offer,
@@ -56,6 +91,7 @@ pub fn description_matches(
                 from,
                 to,
                 kind,
+                policy: policy(allow_relay),
             },
             now_ms as i64,
         )
@@ -111,7 +147,23 @@ mod tests {
 
     #[test]
     fn description_check_rejects_unknown_kinds() {
-        assert!(!description_matches("{}", "p", "a", "b", "rollback", 0.0));
-        assert!(!description_matches("{}", "p", "a", "b", "offer", 0.0));
+        assert!(!description_matches(
+            "{}", "p", "a", "b", "rollback", 0.0, true
+        ));
+        assert!(!description_matches(
+            "{}", "p", "a", "b", "offer", 0.0, false
+        ));
+    }
+
+    #[test]
+    fn quality_and_policy_mirror_proto() {
+        let relay = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:0 1 udp 1 192.0.2.1 5000 typ relay\r\n";
+        assert!(!sdp_allowed(relay, false));
+        assert!(sdp_allowed(relay, true));
+        assert_eq!(candidate_path("srflx").as_deref(), Some("direct"));
+        assert_eq!(connection_quality("relay", 1).as_deref(), Some("relayed"));
+        assert_eq!(connection_quality("host", 9_000).as_deref(), Some("slow"));
+        assert_eq!(connection_quality("host", 10).as_deref(), Some("good"));
+        assert_eq!(connection_quality("nope", 10), None);
     }
 }

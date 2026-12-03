@@ -22,9 +22,22 @@ struct Harness {
     router: Router,
 }
 
+const STUN: &str = "stun:stun.example:3478";
+const TURN_URLS: &str = "turn:turn.example:3478?transport=udp,turns:turn.example:5349";
+const TURN_SECRET: &str = "north-secret-0123456789abcdef0123456789";
+
 impl Harness {
     fn new(db: PgPool, origin: &str) -> Self {
-        let app = App(Arc::new(Config::new(db, origin.into(), None, None, false)));
+        Self::build(db, origin, false)
+    }
+
+    fn build(db: PgPool, origin: &str, relay: bool) -> Self {
+        let stun = relay.then(|| STUN.to_owned());
+        let mut config = Config::new(db, origin.into(), stun, None, false);
+        if relay {
+            config.turn = Some(ice::Turn::parse(TURN_URLS, TURN_SECRET).unwrap());
+        }
+        let app = App(Arc::new(config));
         let router = router(
             app.clone(),
             "/nonexistent",
@@ -702,6 +715,36 @@ fn startup_configuration_is_validated() {
     }
 }
 
+async fn serve(pool: PgPool, relay: bool) -> (Harness, u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let harness = Harness::build(pool, &origin, relay);
+    let app = harness.app.clone();
+    let router = router(
+        app.clone(),
+        "/nonexistent",
+        content_security_policy(&origin).unwrap(),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = app
+                .0
+                .shutdown
+                .subscribe()
+                .wait_for(|stopping| *stopping)
+                .await;
+        })
+        .await
+        .unwrap();
+    });
+    (harness, port, server)
+}
+
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -761,25 +804,7 @@ fn offer(paired: &Paired, sdp: &str) -> Value {
 
 #[sqlx::test]
 async fn signaling_relays_to_ready_peers_and_stops_on_revoke(pool: PgPool) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let harness = Harness::new(pool, &origin);
-    tokio::spawn({
-        let router = router(
-            harness.app.clone(),
-            "/nonexistent",
-            content_security_policy(&origin).unwrap(),
-        );
-        async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        }
-    });
+    let (harness, port, _server) = serve(pool, false).await;
     let paired = pair(&harness).await;
     let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:0 1 udp 1 192.0.2.1 5000 typ host\r\n";
 
@@ -825,25 +850,7 @@ async fn signaling_relays_to_ready_peers_and_stops_on_revoke(pool: PgPool) {
 
 #[sqlx::test]
 async fn signaling_drops_peers_that_send_relays_forgeries_or_wrong_roles(pool: PgPool) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let harness = Harness::new(pool, &origin);
-    tokio::spawn({
-        let router = router(
-            harness.app.clone(),
-            "/nonexistent",
-            content_security_policy(&origin).unwrap(),
-        );
-        async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        }
-    });
+    let (harness, port, _server) = serve(pool, false).await;
     let paired = pair(&harness).await;
     let direct = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
     let relay = format!("{direct}a=candidate:0 1 udp 1 192.0.2.1 5000 typ relay\r\n");
@@ -877,31 +884,7 @@ async fn signaling_drops_peers_that_send_relays_forgeries_or_wrong_roles(pool: P
 
 #[sqlx::test]
 async fn shutdown_closes_open_signaling_sockets(pool: PgPool) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let origin = format!("http://127.0.0.1:{port}");
-    let harness = Harness::new(pool, &origin);
-    let app = harness.app.clone();
-    let router = router(
-        app.clone(),
-        "/nonexistent",
-        content_security_policy(&origin).unwrap(),
-    );
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown({
-            let app = app.clone();
-            async move {
-                let mut stop = app.0.shutdown.subscribe();
-                let _ = stop.wait_for(|stopping| *stopping).await;
-            }
-        })
-        .await
-        .unwrap();
-    });
+    let (harness, port, server) = serve(pool, false).await;
     let device = login(&harness, [10, 0, 2, 1]).await;
     let mut socket = connect(port, &device).await;
     say(&mut socket, json!({"type": "presence", "ready": true})).await;
@@ -912,4 +895,146 @@ async fn shutdown_closes_open_signaling_sockets(pool: PgPool) {
         .await
         .expect("server did not stop")
         .unwrap();
+}
+
+#[sqlx::test]
+async fn ice_config_requires_a_session_and_an_active_pairing(pool: PgPool) {
+    let harness = Harness::new(pool, LOCAL);
+    let reply = harness.call("GET", "/v1/ice").send().await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let lonely = login(&harness, [10, 0, 3, 1]).await;
+    let reply = harness.call("GET", "/v1/ice").session(&lonely).send().await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+
+    let paired = pair(&harness).await;
+    let reply = harness
+        .call("GET", "/v1/ice")
+        .session(&paired.phone)
+        .send()
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.json,
+        json!({"ice_servers": [], "ttl": 3600, "relay": false})
+    );
+
+    harness
+        .call("POST", &format!("/v1/pairs/{}/revoke", paired.id))
+        .session(&paired.mac)
+        .send()
+        .await;
+    let reply = harness
+        .call("GET", "/v1/ice")
+        .session(&paired.phone)
+        .send()
+        .await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn ice_config_issues_expiring_credentials_per_device(pool: PgPool) {
+    let harness = Harness::build(pool, LOCAL, true);
+    let paired = pair(&harness).await;
+    let fetch = |device: &Device| harness.call("GET", "/v1/ice").session(device).send();
+    let phone = fetch(&paired.phone).await;
+    let mac = fetch(&paired.mac).await;
+    assert_eq!(phone.status, StatusCode::OK);
+    assert_eq!(phone.json["relay"], true);
+    assert_eq!(phone.json["ttl"], 3600);
+    let servers = phone.json["ice_servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0], json!({"urls": [STUN]}));
+    assert_eq!(
+        servers[1]["urls"],
+        json!([
+            "turn:turn.example:3478?transport=udp",
+            "turns:turn.example:5349"
+        ])
+    );
+
+    let username = servers[1]["username"].as_str().unwrap();
+    let (expiry, _) = username.split_once(':').unwrap();
+    let remaining = expiry.parse::<i64>().unwrap() - now();
+    assert!((3590..=3600).contains(&remaining), "{remaining}");
+    assert!(!username.contains(&paired.phone.id));
+    let turn = ice::Turn::parse(TURN_URLS, TURN_SECRET).unwrap();
+    let (_, credential) = turn.credentials(&paired.phone.id, expiry.parse().unwrap());
+    assert_eq!(servers[1]["credential"], credential);
+    assert_ne!(
+        mac.json["ice_servers"][1]["username"], servers[1]["username"],
+        "each device gets its own TURN identity"
+    );
+}
+
+#[sqlx::test]
+async fn relay_candidates_are_relayed_only_when_turn_is_configured(pool: PgPool) {
+    let relay = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:0 1 udp 1 192.0.2.1 5000 typ relay raddr 0.0.0.0 rport 0\r\n";
+    let (harness, port, _server) = serve(pool, true).await;
+    let paired = pair(&harness).await;
+    let mut mac = connect(port, &paired.mac).await;
+    let mut phone = connect(port, &paired.phone).await;
+    say(&mut mac, json!({"type": "presence", "ready": true})).await;
+    loop {
+        say(&mut phone, json!({"type": "lease", "pair": paired.id})).await;
+        if hear(&mut phone).await["ready"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sent = offer(&paired, relay);
+    say(&mut phone, sent.clone()).await;
+    let relayed = hear(&mut mac).await;
+    assert_eq!(relayed["payload"], sent["payload"]);
+}
+
+#[sqlx::test]
+async fn public_config_advertises_whether_relay_is_available(pool: PgPool) {
+    for (relay, stun) in [(false, Value::Null), (true, json!(STUN))] {
+        let harness = Harness::build(pool.clone(), LOCAL, relay);
+        let reply = harness.call("GET", "/v1/config").send().await;
+        assert_eq!(
+            reply.json,
+            json!({"stun": stun, "turn": relay, "google": false})
+        );
+    }
+}
+
+#[sqlx::test]
+async fn connection_reports_are_validated_and_session_bound(pool: PgPool) {
+    let harness = Harness::new(pool, LOCAL);
+    let device = login(&harness, [10, 0, 3, 2]).await;
+    let post = |body: Value| {
+        harness
+            .call("POST", "/v1/connections")
+            .session(&device)
+            .json(&body)
+            .send()
+    };
+    for body in [
+        json!({"outcome": "connected", "path": "relay", "setup_ms": 900}),
+        json!({"outcome": "connected", "path": "lan", "setup_ms": 40}),
+        json!({"outcome": "failed", "path": null, "setup_ms": 15000}),
+    ] {
+        assert_eq!(post(body).await.status, StatusCode::NO_CONTENT);
+    }
+    for body in [
+        json!({"outcome": "connected", "path": null, "setup_ms": 1}),
+        json!({"outcome": "failed", "path": "relay", "setup_ms": 1}),
+        json!({"outcome": "failed", "path": null, "setup_ms": 120001}),
+    ] {
+        assert_eq!(post(body).await.status, StatusCode::BAD_REQUEST);
+    }
+    for body in [
+        json!({"outcome": "connected", "path": "wifi", "setup_ms": 1}),
+        json!({"outcome": "connected", "path": "lan", "setup_ms": 1, "device": "x"}),
+        json!({"outcome": "connected", "path": "lan", "setup_ms": -1}),
+    ] {
+        assert!(post(body).await.status.is_client_error());
+    }
+    let anonymous = harness
+        .call("POST", "/v1/connections")
+        .json(&json!({"outcome": "failed", "path": null, "setup_ms": 1}))
+        .send()
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
 }

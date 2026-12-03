@@ -64,12 +64,19 @@ pub struct Description {
     pub sdp: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    Direct,
+    AllowRelay,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Route<'a> {
     pub pair: &'a str,
     pub from: &'a str,
     pub to: &'a str,
     pub kind: Kind,
+    pub policy: Policy,
 }
 
 impl Description {
@@ -90,12 +97,11 @@ impl Description {
             && self.to == route.to
             && is_hex(&self.id, 16)
             && self.time.abs_diff(now_ms) <= MAX_SKEW_MS
-            && direct_sdp(&self.sdp)
+            && sdp_allowed(&self.sdp, route.policy)
     }
 }
 
-/// Accepts exactly one data-channel section and only candidates that need no relay.
-pub fn direct_sdp(sdp: &str) -> bool {
+pub fn sdp_allowed(sdp: &str, policy: Policy) -> bool {
     if sdp.len() > MAX_SDP || !sdp.starts_with("v=0") {
         return false;
     }
@@ -109,9 +115,12 @@ pub fn direct_sdp(sdp: &str) -> bool {
         }
         if line.starts_with("a=candidate:") {
             let mut fields = line.split_ascii_whitespace();
-            if fields.nth(6) != Some("typ")
-                || !matches!(fields.next(), Some("host" | "srflx" | "prflx"))
-            {
+            let allowed = match (fields.nth(6), fields.next()) {
+                (Some("typ"), Some("host" | "srflx" | "prflx")) => true,
+                (Some("typ"), Some("relay")) => policy == Policy::AllowRelay,
+                _ => false,
+            };
+            if !allowed {
                 return false;
             }
         }
@@ -145,24 +154,49 @@ mod tests {
             from: "phone",
             to: "mac",
             kind: Kind::Offer,
+            policy: Policy::Direct,
         }
     }
 
+    fn candidate(kind: &str) -> String {
+        format!("{BASE}a=candidate:0 1 udp 1 192.0.2.1 5000 typ {kind} raddr 0.0.0.0 rport 0\r\n")
+    }
+
     #[test]
-    fn allows_only_direct_data_candidates() {
+    fn direct_policy_allows_only_candidates_that_need_no_relay() {
         for kind in ["host", "srflx", "prflx"] {
-            assert!(direct_sdp(&format!(
-                "{BASE}a=candidate:0 1 udp 1 192.0.2.1 5000 typ {kind}\r\n"
-            )));
+            assert!(sdp_allowed(&candidate(kind), Policy::Direct));
         }
-        assert!(!direct_sdp(&format!(
-            "{BASE}a=candidate:0 1 udp 1 192.0.2.1 5000 typ relay\r\n"
-        )));
-        assert!(!direct_sdp(&format!(
-            "{BASE}m=video 1 UDP/TLS/RTP/SAVPF 99\r\n"
-        )));
-        assert!(!direct_sdp("v=0\r\n"));
-        assert!(!direct_sdp(&format!("{BASE}{}", "a=x\r\n".repeat(4000))));
+        assert!(!sdp_allowed(&candidate("relay"), Policy::Direct));
+    }
+
+    #[test]
+    fn relay_policy_adds_relay_candidates_and_nothing_else() {
+        for kind in ["host", "srflx", "prflx", "relay"] {
+            assert!(sdp_allowed(&candidate(kind), Policy::AllowRelay));
+        }
+        for bad in ["bogus", "RELAY", ""] {
+            assert!(!sdp_allowed(&candidate(bad), Policy::AllowRelay));
+        }
+        assert!(!sdp_allowed(
+            &format!("{BASE}a=candidate:0 1 udp 1 192.0.2.1 5000 type relay\r\n"),
+            Policy::AllowRelay
+        ));
+    }
+
+    #[test]
+    fn sdp_must_be_one_data_channel_of_bounded_size() {
+        for policy in [Policy::Direct, Policy::AllowRelay] {
+            assert!(!sdp_allowed(
+                &format!("{BASE}m=video 1 UDP/TLS/RTP/SAVPF 99\r\n"),
+                policy
+            ));
+            assert!(!sdp_allowed("v=0\r\n", policy));
+            assert!(!sdp_allowed(
+                &format!("{BASE}{}", "a=x\r\n".repeat(4000)),
+                policy
+            ));
+        }
     }
 
     #[test]
@@ -184,6 +218,16 @@ mod tests {
         assert!(swapped(|d| d.to = "phone".into()));
         assert!(swapped(|d| d.id = "AB".repeat(16)));
         assert!(swapped(|d| d.sdp = "v=0".into()));
+        let relayed = Description {
+            sdp: candidate("relay"),
+            ..description()
+        };
+        assert!(!relayed.matches(route(), at));
+        let allow = Route {
+            policy: Policy::AllowRelay,
+            ..route()
+        };
+        assert!(relayed.matches(allow, at));
     }
 
     #[test]
