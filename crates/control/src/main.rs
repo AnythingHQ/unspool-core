@@ -26,6 +26,7 @@ use std::{
 };
 use tokio::sync::{RwLock, watch};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
+use unspool_proto::{digest, is_hex};
 
 #[derive(Clone)]
 struct App(Arc<Config>);
@@ -113,17 +114,6 @@ fn random(bytes: usize) -> String {
     let mut buffer = vec![0; bytes];
     OsRng.fill_bytes(&mut buffer);
     hex::encode(buffer)
-}
-
-fn digest(bytes: impl AsRef<[u8]>) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn hex_len(value: &str, bytes: usize) -> bool {
-    value.len() == bytes * 2
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// The route pattern as registered (for example `/v1/signal`), never the raw URI, so logs and

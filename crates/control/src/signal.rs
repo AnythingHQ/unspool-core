@@ -3,43 +3,17 @@ use axum::{
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     http::HeaderMap,
 };
-use serde::Deserialize;
 use tokio::sync::mpsc;
+use unspool_proto::{
+    device,
+    signal::{ClientMessage, Description, Kind, LEASE_SECONDS, MAX_PAYLOAD, Route, ServerMessage},
+};
 
 pub(super) struct Client {
     generation: String,
     send: mpsc::Sender<String>,
     ready: bool,
     heartbeat: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Incoming {
-    Presence {
-        ready: bool,
-    },
-    Lease {
-        pair: String,
-    },
-    Signal {
-        pair: String,
-        payload: String,
-        signature: String,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Description {
-    v: u8,
-    id: String,
-    pair: String,
-    from: String,
-    to: String,
-    time: i64,
-    kind: String,
-    sdp: String,
 }
 
 pub(super) async fn upgrade(
@@ -128,6 +102,10 @@ async fn transmit(socket: &mut WebSocket, value: String) -> Result<()> {
     .map_err(|_| MISSING)
 }
 
+fn encode(message: ServerMessage) -> String {
+    serde_json::to_string(&message).unwrap_or_default()
+}
+
 async fn handle(
     app: &App,
     device: &str,
@@ -135,8 +113,8 @@ async fn handle(
     socket: &mut WebSocket,
     text: &str,
 ) -> Result<()> {
-    match serde_json::from_str::<Incoming>(text).map_err(|_| BAD)? {
-        Incoming::Presence { ready } => {
+    match serde_json::from_str::<ClientMessage>(text).map_err(|_| BAD)? {
+        ClientMessage::Presence { ready } => {
             let mut sockets = app.0.sockets.write().await;
             let client = sockets
                 .get_mut(device)
@@ -145,11 +123,11 @@ async fn handle(
             client.ready = ready;
             client.heartbeat = now();
         }
-        Incoming::Lease { pair } => {
+        ClientMessage::Lease { pair } => {
             let record = pairing::find(app, &pair).await?;
             let peer = record.peer(device)?;
             if !record.active || record.revoked {
-                return transmit(socket, json!({"type":"revoked","pair":pair}).to_string()).await;
+                return transmit(socket, encode(ServerMessage::Revoked { pair })).await;
             }
             let ready = app
                 .0
@@ -158,18 +136,23 @@ async fn handle(
                 .await
                 .get(peer)
                 .is_some_and(|client| client.ready && now() - client.heartbeat < 25);
+            let expires = now() + LEASE_SECONDS;
             transmit(
                 socket,
-                json!({"type":"lease","pair":pair,"ready":ready,"expires":now()+26}).to_string(),
+                encode(ServerMessage::Lease {
+                    pair,
+                    ready,
+                    expires,
+                }),
             )
             .await?;
         }
-        Incoming::Signal {
+        ClientMessage::Signal {
             pair,
             payload,
             signature,
         } => {
-            if !hex_len(&signature, 64) || payload.len() > 16_000 {
+            if !is_hex(&signature, 64) || payload.len() > MAX_PAYLOAD {
                 return Err(BAD);
             }
             let record = pairing::find(app, &pair).await?;
@@ -177,43 +160,42 @@ async fn handle(
             if !record.active || record.revoked {
                 return Err(AUTH);
             }
-            let description: Description = serde_json::from_str(&payload).map_err(|_| BAD)?;
             let kind = if device == record.mac {
-                "answer"
+                Kind::Answer
             } else {
-                "offer"
+                Kind::Offer
             };
-            if description.v != 1
-                || description.kind != kind
-                || description.pair != pair
-                || description.from != device
-                || description.to != peer
-                || !hex_len(&description.id, 16)
-                || description.time.abs_diff(now() * 1000) > 45_000
-                || !direct_sdp(&description.sdp)
-            {
+            let route = Route {
+                pair: &pair,
+                from: device,
+                to: peer,
+                kind,
+            };
+            if !Description::decode(&payload).is_some_and(|d| d.matches(route, now() * 1000)) {
                 return Err(BAD);
             }
             let key = sqlx::query_scalar::<_, String>("SELECT public_key FROM devices WHERE id=$1")
                 .bind(device)
                 .fetch_one(&app.0.db)
                 .await?;
-            if !auth::valid_device_signature(
-                &key,
-                &format!("unspool signal v1\n{payload}"),
-                &signature,
-            ) {
+            if !device::verify(&key, &device::signal_message(&payload), &signature) {
                 return Err(AUTH);
             }
-            let sent = app.0.sockets.read().await.get(peer)
+            let relayed = encode(ServerMessage::Signal {
+                pair: pair.clone(),
+                payload,
+                signature,
+            });
+            let sent = app
+                .0
+                .sockets
+                .read()
+                .await
+                .get(peer)
                 .filter(|client| client.ready && now() - client.heartbeat < 25)
-                .is_some_and(|client| client.send.try_send(json!({"type":"signal","pair":pair,"payload":payload,"signature":signature}).to_string()).is_ok());
+                .is_some_and(|client| client.send.try_send(relayed).is_ok());
             if !sent {
-                transmit(
-                    socket,
-                    json!({"type":"unavailable","pair":pair}).to_string(),
-                )
-                .await?;
+                transmit(socket, encode(ServerMessage::Unavailable { pair })).await?;
             }
         }
     }
@@ -224,54 +206,9 @@ pub(super) async fn notify_revoked(app: &App, pair: &pairing::Pair) {
     let sockets = app.0.sockets.read().await;
     for device in std::iter::once(&pair.mac).chain(pair.phone.iter()) {
         if let Some(client) = sockets.get(device) {
-            let _ = client
-                .send
-                .try_send(json!({"type":"revoked","pair":pair.id}).to_string());
+            let _ = client.send.try_send(encode(ServerMessage::Revoked {
+                pair: pair.id.clone(),
+            }));
         }
-    }
-}
-
-fn direct_sdp(sdp: &str) -> bool {
-    if sdp.len() > 14_000 || !sdp.starts_with("v=0") {
-        return false;
-    }
-    let mut media = 0;
-    for line in sdp.lines() {
-        if line.starts_with("m=") {
-            media += 1;
-            if !line.starts_with("m=application ") {
-                return false;
-            }
-        }
-        if line.starts_with("a=candidate:") {
-            let mut fields = line.split_ascii_whitespace();
-            if fields.nth(6) != Some("typ")
-                || !matches!(fields.next(), Some("host" | "srflx" | "prflx"))
-            {
-                return false;
-            }
-        }
-    }
-    media == 1
-}
-
-#[cfg(test)]
-mod tests {
-    use super::direct_sdp;
-
-    #[test]
-    fn allows_only_direct_data_candidates() {
-        let base = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
-        for kind in ["host", "srflx", "prflx"] {
-            assert!(direct_sdp(&format!(
-                "{base}a=candidate:0 1 udp 1 192.0.2.1 5000 typ {kind}\r\n"
-            )));
-        }
-        assert!(!direct_sdp(&format!(
-            "{base}a=candidate:0 1 udp 1 192.0.2.1 5000 typ relay\r\n"
-        )));
-        assert!(!direct_sdp(&format!(
-            "{base}m=video 1 UDP/TLS/RTP/SAVPF 99\r\n"
-        )));
     }
 }

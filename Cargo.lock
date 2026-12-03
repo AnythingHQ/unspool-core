@@ -1028,6 +1028,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "k256"
+version = "0.13.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
+dependencies = [
+ "cfg-if",
+ "ecdsa",
+ "elliptic-curve",
+ "once_cell",
+ "sha2",
+ "signature",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2488,10 +2502,8 @@ dependencies = [
  "futures-util",
  "hex",
  "jsonwebtoken",
- "p256",
  "rand 0.8.8",
  "reqwest",
- "secp256k1",
  "serde",
  "serde_json",
  "sha2",
@@ -2502,7 +2514,32 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "unspool-proto",
  "url",
+]
+
+[[package]]
+name = "unspool-proto"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "k256",
+ "p256",
+ "secp256k1",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "unspool-wasm"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "hex",
+ "unspool-proto",
+ "wasm-bindgen",
 ]
 
 [[package]]

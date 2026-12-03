@@ -2,13 +2,30 @@
 
 Unspool Core is the Rust control service for browser-to-browser file transfers. It authenticates devices, remembers approved pairings, and exchanges signed WebRTC connection messages. The browsers transfer the files directly. File writes, verification, and receipts run on the receiving device.
 
+## Workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| `crates/proto` | `unspool-proto`: the wire protocol with no I/O. Signed message formats, P-256 device signatures, NIP-98 proofs, pairing transcripts, signaling messages, and SDP rules. |
+| `crates/control` | `unspool-control`: the HTTP and WebSocket service, PostgreSQL storage, and migrations. |
+| `crates/wasm` | `unspool-wasm`: `wasm-bindgen` exports of `unspool-proto` for the browser app. |
+
+The browser and the service share one implementation of every signed string and validation rule. Device keys stay in WebCrypto, whose raw P-256 signatures are already the wire format, while the Nostr key is signed through `unspool-wasm`.
+
+Build the browser module with the `wasm-bindgen` CLI at the version pinned in `Cargo.lock`:
+
+```sh
+cargo build --locked -p unspool-wasm --target wasm32-unknown-unknown --release
+wasm-bindgen --target web --out-dir pkg target/wasm32-unknown-unknown/release/unspool_wasm.wasm
+```
+
 ## Run locally
 
 Install Rust and PostgreSQL. Create a local database named `unspool`. The service applies the checked-in SQL migrations on startup.
 
 ```sh
 createdb unspool
-DATABASE_URL=postgresql://localhost/unspool cargo run --locked
+DATABASE_URL=postgresql://localhost/unspool cargo run --locked -p unspool-control
 ```
 
 The database-backed readiness endpoint returns HTTP 204 when the service can reach PostgreSQL.
@@ -53,8 +70,8 @@ PostgreSQL stores account and device keys, pairing records, hashed session ident
 
 ```sh
 cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-DATABASE_URL=postgresql://localhost/postgres cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+DATABASE_URL=postgresql://localhost/postgres cargo test --locked --workspace
 ```
 
 The integration tests use `#[sqlx::test]`: each test creates and migrates its own temporary database, so `DATABASE_URL` must name a server where the role can create databases. They cover device login and challenge replay, Nostr proof freshness and body binding, the full pairing and revocation flow, origin checks, rate limiting, live WebSocket signaling, and shutdown. CI runs the same commands against a PostgreSQL service.

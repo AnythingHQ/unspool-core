@@ -1,6 +1,7 @@
 use super::*;
 use axum::{body::Bytes, extract::Path, http::HeaderMap};
 use serde::{Deserialize, Serialize};
+use unspool_proto::{device, pairing::Transcript};
 
 #[derive(Deserialize)]
 pub(super) struct Claim {
@@ -8,19 +9,6 @@ pub(super) struct Claim {
     capability: String,
     mac: String,
     phone: String,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Transcript {
-    version: u8,
-    id: String,
-    root: String,
-    pub mac: String,
-    pub phone: String,
-    mac_key: String,
-    phone_key: String,
-    capability_hash: String,
-    expires: i64,
 }
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -38,7 +26,7 @@ pub(super) struct Pair {
 }
 
 pub(super) async fn find(app: &App, id: &str) -> Result<Pair> {
-    if !hex_len(id, 16) {
+    if !is_hex(id, 16) {
         return Err(MISSING);
     }
     sqlx::query_as::<_, Pair>("SELECT * FROM pairs WHERE id = $1")
@@ -69,7 +57,7 @@ pub(super) async fn create(
     let (mac, _) = auth::active_device(&app, &headers).await?;
     let id = random(16);
     let capability = random(32);
-    let expires = now() + 120;
+    let expires = now() + unspool_proto::pairing::SLOT_SECONDS;
     sqlx::query("INSERT INTO pairs (id, capability_hash, mac, expires) VALUES ($1, $2, $3, $4)")
         .bind(&id)
         .bind(digest(&capability))
@@ -90,7 +78,7 @@ pub(super) async fn claim(
     let (phone, _) = auth::active_device(&app, &headers).await?;
     let root = auth::root(&app, &headers, "/v1/pairs/claim", &body).await?;
     let input: Claim = serde_json::from_slice(&body).map_err(|_| BAD)?;
-    if phone != input.phone || phone == input.mac || !hex_len(&input.capability, 32) {
+    if phone != input.phone || phone == input.mac || !is_hex(&input.capability, 32) {
         return Err(BAD);
     }
     let pair = find(&app, &input.id).await?;
@@ -106,8 +94,8 @@ pub(super) async fn claim(
         .fetch_one(&app.0.db)
         .await?;
     let capability_hash = digest(&input.capability);
-    let transcript = serde_json::to_string(&Transcript {
-        version: 1,
+    let transcript = Transcript {
+        version: Transcript::VERSION,
         id: pair.id,
         root: root.clone(),
         mac: pair.mac,
@@ -116,8 +104,8 @@ pub(super) async fn claim(
         phone_key,
         capability_hash: capability_hash.clone(),
         expires: pair.expires,
-    })
-    .map_err(|_| BAD)?;
+    }
+    .encode();
     let mut transaction = app.0.db.begin().await?;
     sqlx::query("INSERT INTO accounts VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(&root)
@@ -174,11 +162,7 @@ pub(super) async fn approve(
         .bind(&device)
         .fetch_one(&app.0.db)
         .await?;
-    if !auth::valid_device_signature(
-        &key,
-        &format!("unspool pair v1\n{transcript}"),
-        &input.signature,
-    ) {
+    if !device::verify(&key, &device::pair_message(&transcript), &input.signature) {
         return Err(AUTH);
     }
     let query = if device == pair.mac {

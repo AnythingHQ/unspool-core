@@ -1,0 +1,17 @@
+[package]
+name = "unspool-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+hex.workspace = true
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+secp256k1 = "0.30"

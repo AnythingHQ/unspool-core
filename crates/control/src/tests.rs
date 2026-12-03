@@ -6,16 +6,14 @@ use axum::{
     body::{Body, to_bytes},
     http::HeaderMap,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use secp256k1::{Keypair, Secp256k1};
 use serde_json::{Value, json};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
 use tower::ServiceExt;
+use unspool_proto::{device as wire, nostr as nostr_wire};
 
 const LOCAL: &str = "http://localhost:8080";
 
@@ -128,7 +126,7 @@ impl Call<'_> {
 }
 
 struct Device {
-    key: SigningKey,
+    secret: Vec<u8>,
     id: String,
     cookie: String,
     ip: IpAddr,
@@ -136,17 +134,20 @@ struct Device {
 
 impl Device {
     fn sign(&self, message: &str) -> String {
-        sign(&self.key, message)
+        sign(&self.secret, message)
     }
 }
 
-fn sign(key: &SigningKey, message: &str) -> String {
-    let signature: Signature = key.sign(message.as_bytes());
-    hex::encode(signature.to_bytes())
+fn secret() -> Vec<u8> {
+    hex::decode(random(32)).unwrap()
 }
 
-fn public_hex(key: &SigningKey) -> String {
-    hex::encode(key.verifying_key().to_encoded_point(false).as_bytes())
+fn sign(secret: &[u8], message: &str) -> String {
+    wire::sign(secret, message).unwrap()
+}
+
+fn public_hex(secret: &[u8]) -> String {
+    wire::public_key(secret).unwrap()
 }
 
 async fn challenge(harness: &Harness, ip: IpAddr) -> String {
@@ -159,13 +160,10 @@ async fn challenge(harness: &Harness, ip: IpAddr) -> String {
 
 async fn login(harness: &Harness, ip: [u8; 4]) -> Device {
     let ip: IpAddr = ip.into();
-    let key = SigningKey::random(&mut rand::rngs::OsRng);
-    let public = public_hex(&key);
+    let secret = secret();
+    let public = public_hex(&secret);
     let nonce = challenge(harness, ip).await;
-    let signature = sign(
-        &key,
-        &format!("unspool device v1\n{}\n{nonce}", harness.origin()),
-    );
+    let signature = sign(&secret, &wire::login_message(harness.origin(), &nonce));
     let mut call = harness.call("POST", "/v1/auth/device").json(&json!({
         "public_key": public, "nonce": nonce, "signature": signature
     }));
@@ -175,41 +173,26 @@ async fn login(harness: &Harness, ip: [u8; 4]) -> Device {
     let set = reply.headers[header::SET_COOKIE].to_str().unwrap();
     let cookie = set.split(';').next().unwrap().to_owned();
     Device {
-        key,
+        secret,
         id: reply.json["id"].as_str().unwrap().to_owned(),
         cookie,
         ip,
     }
 }
 
-/// A NIP-98 `Authorization` header. `signed_body` is what the event commits to, which tests
-/// deliberately vary from the body actually sent.
 fn nostr(seed: u8, origin: &str, path: &str, signed_body: &[u8], created_at: i64) -> String {
-    let secp = Secp256k1::new();
-    let keypair = Keypair::from_seckey_slice(&secp, &[seed; 32]).unwrap();
-    let pubkey = keypair.x_only_public_key().0.to_string();
-    let tags = json!([
-        ["u", format!("{origin}{path}")],
-        ["method", "POST"],
-        ["payload", digest(signed_body)]
-    ]);
-    let canonical = serde_json::to_vec(&json!([0, pubkey, created_at, 27235, tags, ""])).unwrap();
-    let hash: [u8; 32] = Sha256::digest(canonical).into();
-    let signature = secp.sign_schnorr_no_aux_rand(&hash, &keypair);
-    let event = json!({
-        "id": hex::encode(hash), "pubkey": pubkey, "created_at": created_at,
-        "kind": 27235, "tags": tags, "content": "", "sig": signature.to_string()
-    });
-    format!("Nostr {}", STANDARD.encode(event.to_string()))
+    nostr_wire::authorization(
+        &[seed; 32],
+        &[0; 32],
+        &format!("{origin}{path}"),
+        signed_body,
+        created_at,
+    )
+    .unwrap()
 }
 
 fn nostr_root(seed: u8) -> String {
-    let secp = Secp256k1::new();
-    Keypair::from_seckey_slice(&secp, &[seed; 32])
-        .unwrap()
-        .x_only_public_key()
-        .0
-        .to_string()
+    nostr_wire::public_key(&[seed; 32]).unwrap()
 }
 
 /// Performs a signed Nostr request from `device`, using a fresh challenge nonce.
@@ -269,7 +252,7 @@ async fn pair(harness: &Harness) -> Paired {
 #[sqlx::test]
 async fn device_login_consumes_each_challenge_once(pool: PgPool) {
     let harness = Harness::new(pool, LOCAL);
-    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let key = secret();
     let nonce = challenge(&harness, [10, 0, 0, 1].into()).await;
     let body = json!({
         "public_key": public_hex(&key), "nonce": nonce,
@@ -294,8 +277,8 @@ async fn device_login_consumes_each_challenge_once(pool: PgPool) {
 #[sqlx::test]
 async fn device_login_rejects_signatures_for_another_origin_or_key(pool: PgPool) {
     let harness = Harness::new(pool, LOCAL);
-    let key = SigningKey::random(&mut rand::rngs::OsRng);
-    let other = SigningKey::random(&mut rand::rngs::OsRng);
+    let key = secret();
+    let other = secret();
     let nonce = challenge(&harness, [10, 0, 0, 1].into()).await;
     for (signer, origin) in [(&key, "https://evil.example"), (&other, LOCAL)] {
         let body = json!({
@@ -325,7 +308,7 @@ async fn device_login_rejects_signatures_for_another_origin_or_key(pool: PgPool)
 #[sqlx::test]
 async fn expired_challenges_are_refused(pool: PgPool) {
     let harness = Harness::new(pool.clone(), LOCAL);
-    let key = SigningKey::random(&mut rand::rngs::OsRng);
+    let key = secret();
     let nonce = challenge(&harness, [10, 0, 0, 1].into()).await;
     sqlx::query("UPDATE challenges SET expires = 0")
         .execute(&pool)
