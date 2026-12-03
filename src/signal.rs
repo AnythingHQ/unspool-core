@@ -81,9 +81,11 @@ async fn listen(app: App, device: String, token: String, mut socket: WebSocket) 
         },
     );
     let mut interval = tokio::time::interval(Duration::from_secs(10));
+    let mut stop = app.0.shutdown.subscribe();
     let mut messages = 0;
     loop {
         tokio::select! {
+            _ = async { let _ = stop.wait_for(|stopping| *stopping).await; } => break,
             message = socket.recv() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {

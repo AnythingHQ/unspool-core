@@ -10,10 +10,13 @@ pub(super) fn valid_device_signature(key: &str, message: &str, signature: &str) 
     if !hex_len(key, 65) || !hex_len(signature, 64) {
         return false;
     }
-    let Ok(key) = VerifyingKey::from_sec1_bytes(&hex::decode(key).unwrap()) else {
+    let (Ok(key), Ok(signature)) = (hex::decode(key), hex::decode(signature)) else {
         return false;
     };
-    let Ok(signature) = Signature::from_slice(&hex::decode(signature).unwrap()) else {
+    let (Ok(key), Ok(signature)) = (
+        VerifyingKey::from_sec1_bytes(&key),
+        Signature::from_slice(&signature),
+    ) else {
         return false;
     };
     key.verify(message.as_bytes(), &signature).is_ok()
@@ -92,17 +95,20 @@ pub(super) async fn device(
     ))
 }
 
-pub(super) async fn active_device(app: &App, headers: &HeaderMap) -> Result<(String, String)> {
-    let token = headers
-        .get(header::COOKIE)
-        .and_then(|text| text.to_str().ok())
-        .and_then(|cookies| {
-            cookies
-                .split(';')
-                .find_map(|item| item.trim().strip_prefix("unspool_device="))
-        })
+pub(super) fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|item| item.trim().split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
         .filter(|value| hex_len(value, 32))
-        .ok_or(AUTH)?;
+        .ok_or(AUTH)
+}
+
+pub(super) async fn active_device(app: &App, headers: &HeaderMap) -> Result<(String, String)> {
+    let token = read_cookie(headers, "unspool_device")?;
     let token = digest(token);
     let device = sqlx::query_scalar::<_, String>(
         "SELECT device FROM sessions WHERE token_hash = $1 AND expires > $2",

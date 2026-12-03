@@ -83,19 +83,6 @@ fn cookie(app: &App, name: &str, value: &str, lifetime: u32, same_site: &str) ->
     )
 }
 
-fn read_cookie<'a>(headers: &'a HeaderMap, key: &str) -> Result<&'a str> {
-    headers
-        .get(header::COOKIE)
-        .and_then(|header| header.to_str().ok())
-        .and_then(|raw| {
-            raw.split(';')
-                .filter_map(|item| item.trim().split_once('='))
-                .find_map(|(name, value)| (name == key).then_some(value))
-        })
-        .filter(|value| hex_len(value, 32))
-        .ok_or(AUTH)
-}
-
 async fn begin(app: &App, root: Option<String>, ciphertext: Option<String>) -> Result<Response> {
     let google = app.0.google.as_ref().ok_or(DISABLED)?;
     let state = random(32);
@@ -165,7 +152,7 @@ struct Claims {
 async fn finish(app: &App, headers: &HeaderMap, values: Callback) -> Result<Option<String>> {
     let google = app.0.google.as_ref().ok_or(DISABLED)?;
     let state = values.state.ok_or(AUTH)?;
-    if read_cookie(headers, "unspool_google_state")? != state {
+    if auth::read_cookie(headers, "unspool_google_state")? != state {
         return Err(AUTH);
     }
     let code = values.code.filter(|code| code.len() < 4096).ok_or(AUTH)?;
@@ -258,14 +245,15 @@ pub(super) async fn callback(
         Err(_) => (None, "/?view=send&recovery=failed"),
     };
     let mut response = Redirect::to(target).into_response();
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, HeaderValue::from_str(&clear).unwrap());
-    if let Some(ticket) = ticket {
-        let ticket = cookie(&app, "unspool_recover", &ticket, 120, "Strict");
-        response
-            .headers_mut()
-            .append(header::SET_COOKIE, HeaderValue::from_str(&ticket).unwrap());
+    // Cookie values are fixed attributes plus hex secrets, so these conversions cannot fail.
+    if let Ok(value) = HeaderValue::from_str(&clear) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    if let Some(ticket) = ticket
+        && let Ok(value) =
+            HeaderValue::from_str(&cookie(&app, "unspool_recover", &ticket, 120, "Strict"))
+    {
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
 }
@@ -274,7 +262,7 @@ pub(super) async fn backup(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>> {
-    let ticket = read_cookie(&headers, "unspool_recover")?;
+    let ticket = auth::read_cookie(&headers, "unspool_recover")?;
     let record = sqlx::query_as::<_, (String, String)>("DELETE FROM recovery_tickets t USING recoveries r WHERE t.token_hash=$1 AND t.expires > $2 AND t.root=r.root RETURNING r.root, r.ciphertext")
         .bind(digest(ticket)).bind(now()).fetch_optional(&app.0.db).await?.ok_or(MISSING)?;
     Ok(Json(json!({"root": record.0, "ciphertext": record.1})))

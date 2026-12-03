@@ -1,11 +1,14 @@
 mod auth;
+mod limit;
 mod pairing;
 mod recovery;
 mod signal;
+#[cfg(test)]
+mod tests;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,10 +20,11 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{
     collections::HashMap,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
 
 #[derive(Clone)]
@@ -32,6 +36,32 @@ struct Config {
     stun: Option<String>,
     google: Option<recovery::Google>,
     sockets: RwLock<HashMap<String, signal::Client>>,
+    limiter: limit::Limiter,
+    /// Read the client address from the last `X-Forwarded-For` entry (set by the TLS proxy).
+    trust_proxy: bool,
+    /// Flips to `true` on shutdown so open WebSockets close and graceful shutdown can finish.
+    shutdown: watch::Sender<bool>,
+}
+
+impl Config {
+    fn new(
+        db: PgPool,
+        origin: String,
+        stun: Option<String>,
+        google: Option<recovery::Google>,
+        trust_proxy: bool,
+    ) -> Self {
+        Self {
+            db,
+            origin,
+            stun,
+            google,
+            sockets: RwLock::new(HashMap::new()),
+            limiter: limit::Limiter::default(),
+            trust_proxy,
+            shutdown: watch::channel(false).0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -45,6 +75,7 @@ const MISSING: Error = Error(
     StatusCode::NOT_FOUND,
     "This pairing or session is unavailable",
 );
+const TOO_MANY: Error = Error(StatusCode::TOO_MANY_REQUESTS, "Too many requests");
 const CONFLICT: Error = Error(
     StatusCode::CONFLICT,
     "This action has already been completed or is unavailable",
@@ -58,7 +89,7 @@ impl From<sqlx::Error> for Error {
         {
             return CONFLICT;
         }
-        eprintln!("Database operation failed");
+        tracing::error!(%error, "database operation failed");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Service temporarily unavailable",
@@ -75,8 +106,7 @@ impl IntoResponse for Error {
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
 fn random(bytes: usize) -> String {
@@ -96,16 +126,90 @@ fn hex_len(value: &str, bytes: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The route pattern as registered (for example `/v1/signal`), never the raw URI, so logs and
+/// limits cannot be influenced by path parameters or query strings.
+fn route(req: &Request) -> &str {
+    req.extensions()
+        .get::<MatchedPath>()
+        .map_or("", MatchedPath::as_str)
+}
+
 async fn origin_guard(State(app): State<App>, req: Request, next: Next) -> Response {
     let origin_matches = req
         .headers()
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         == Some(&app.0.origin);
-    if (req.method() != Method::GET || req.uri().path() == "/v1/signal") && !origin_matches {
+    if (req.method() != Method::GET || route(&req) == "/v1/signal") && !origin_matches {
         return Error(StatusCode::FORBIDDEN, "Origin rejected").into_response();
     }
     next.run(req).await
+}
+
+const GENERAL: limit::Rate = limit::Rate {
+    burst: 60.0,
+    per_second: 2.0,
+};
+/// Unauthenticated routes that write a row or start an OAuth flow.
+const STRICT: limit::Rate = limit::Rate {
+    burst: 10.0,
+    per_second: 0.5,
+};
+
+fn client_address(app: &App, req: &Request) -> Option<IpAddr> {
+    if app.0.trust_proxy {
+        let forwarded = req
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(|value| value.trim().parse().ok());
+        if forwarded.is_some() {
+            return forwarded;
+        }
+    }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+}
+
+async fn throttle(State(app): State<App>, req: Request, next: Next) -> Response {
+    let strict = matches!(
+        route(&req),
+        "/v1/auth/challenge" | "/v1/auth/device" | "/v1/recovery/start" | "/v1/recovery/callback"
+    );
+    let key = format!(
+        "{}:{}",
+        if strict { "strict" } else { "general" },
+        client_address(&app, &req).map_or_else(|| "unknown".into(), limit::client_key)
+    );
+    let rate = if strict { STRICT } else { GENERAL };
+    match app.0.limiter.check(&key, rate, Instant::now()) {
+        Ok(()) => next.run(req).await,
+        Err(retry) => {
+            let mut response = TOO_MANY.into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry));
+            response
+        }
+    }
+}
+
+/// One line per request. Logs the route pattern only: URIs can carry OAuth codes and state.
+async fn access_log(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = route(&req).to_owned();
+    let started = Instant::now();
+    let response = next.run(req).await;
+    tracing::info!(
+        %method,
+        %path,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "request"
+    );
+    response
 }
 
 async fn config(State(app): State<App>) -> Json<serde_json::Value> {
@@ -131,57 +235,51 @@ async fn expire(app: App) {
             "DELETE FROM google_flows WHERE expires < $1",
             "DELETE FROM recovery_tickets WHERE expires < $1",
         ] {
-            if sqlx::query(query)
-                .bind(now())
-                .execute(&app.0.db)
-                .await
-                .is_err()
-            {
-                eprintln!("Expiry cleanup failed");
+            if let Err(error) = sqlx::query(query).bind(now()).execute(&app.0.db).await {
+                tracing::error!(%error, query, "expiry cleanup failed");
             }
         }
+        app.0
+            .limiter
+            .prune(Instant::now(), Duration::from_secs(600));
     }
 }
 
-#[tokio::main]
-async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let origin = std::env::var("UNSPOOL_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".into());
-    let url = url::Url::parse(&origin)?;
+fn validate_origin(origin: &str) -> std::result::Result<(), &'static str> {
+    const MESSAGE: &str = "UNSPOOL_ORIGIN must be an HTTPS origin or HTTP loopback origin";
+    let url = url::Url::parse(origin).map_err(|_| MESSAGE)?;
     if url.origin().ascii_serialization() != origin
         || (url.scheme() != "https" && !matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
     {
-        return Err("UNSPOOL_ORIGIN must be an HTTPS origin or HTTP loopback origin".into());
+        return Err(MESSAGE);
     }
-    let stun = std::env::var("UNSPOOL_STUN").ok();
-    if stun.as_ref().is_some_and(|value| {
-        !(value.starts_with("stun:") || value.starts_with("stuns:"))
-            || value
-                .chars()
-                .any(|character| character.is_whitespace() || character == ',')
-    }) {
-        return Err("UNSPOOL_STUN must be one STUN URL".into());
+    Ok(())
+}
+
+fn validate_stun(value: &str) -> std::result::Result<(), &'static str> {
+    if !(value.starts_with("stun:") || value.starts_with("stuns:"))
+        || value
+            .chars()
+            .any(|character| character.is_whitespace() || character == ',')
+    {
+        return Err("UNSPOOL_STUN must be one STUN URL");
     }
+    Ok(())
+}
+
+fn content_security_policy(
+    origin: &str,
+) -> std::result::Result<HeaderValue, Box<dyn std::error::Error>> {
     let origin_connect = origin
         .replacen("https:", "wss:", 1)
         .replacen("http:", "ws:", 1);
-    let csp = format!(
+    Ok(HeaderValue::from_str(&format!(
         "default-src 'self'; connect-src 'self' {origin_connect}; img-src 'self' data:; script-src 'self'; style-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
-    );
-    let db = PgPoolOptions::new()
-        .max_connections(10)
-        .connect(&std::env::var("DATABASE_URL")?)
-        .await?;
-    sqlx::migrate!().run(&db).await?;
-    let google = recovery::Google::from_env(&origin)?;
-    let app = App(Arc::new(Config {
-        db,
-        origin,
-        stun,
-        google,
-        sockets: RwLock::new(HashMap::new()),
-    }));
-    tokio::spawn(expire(app.clone()));
-    let api = Router::new()
+    ))?)
+}
+
+fn api(app: &App) -> Router<App> {
+    Router::new()
         .route("/config", get(config))
         .route("/health", get(health))
         .route("/auth/challenge", post(auth::challenge))
@@ -207,10 +305,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ))
-        .route_layer(middleware::from_fn_with_state(app.clone(), origin_guard));
-    let web = std::env::var("UNSPOOL_WEB").unwrap_or_else(|_| "../../web/dist".into());
-    let router = Router::new()
-        .nest("/v1", api)
+        // Innermost first: origin check, then rate limit, then the access log around both.
+        .route_layer(middleware::from_fn_with_state(app.clone(), origin_guard))
+        .route_layer(middleware::from_fn_with_state(app.clone(), throttle))
+        .route_layer(middleware::from_fn(access_log))
+}
+
+fn router(app: App, web: &str, csp: HeaderValue) -> Router {
+    Router::new()
+        .nest("/v1", api(&app))
         .fallback_service(ServeDir::new(web))
         .layer(SetResponseHeaderLayer::overriding(
             header::REFERRER_POLICY,
@@ -222,12 +325,74 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ))
         .layer(SetResponseHeaderLayer::overriding(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&csp)?,
+            csp,
         ))
-        .with_state(app);
+        .with_state(app)
+}
+
+async fn termination() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "unspool_control=info,warn".into()),
+        )
+        .init();
+    let origin = std::env::var("UNSPOOL_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".into());
+    validate_origin(&origin)?;
+    let stun = std::env::var("UNSPOOL_STUN").ok();
+    if let Some(value) = &stun {
+        validate_stun(value)?;
+    }
+    let trust_proxy = matches!(
+        std::env::var("UNSPOOL_TRUST_PROXY").as_deref(),
+        Ok("1" | "true")
+    );
+    let csp = content_security_policy(&origin)?;
+    let db = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&std::env::var("DATABASE_URL")?)
+        .await?;
+    sqlx::migrate!().run(&db).await?;
+    let google = recovery::Google::from_env(&origin)?;
+    let app = App(Arc::new(Config::new(db, origin, stun, google, trust_proxy)));
+    tokio::spawn(expire(app.clone()));
+    let web = std::env::var("UNSPOOL_WEB").unwrap_or_else(|_| "../../web/dist".into());
+    let router = router(app.clone(), &web, csp);
     let bind = std::env::var("UNSPOOL_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    println!("Unspool listening on {bind}");
-    axum::serve(listener, router).await?;
+    tracing::info!(%bind, trust_proxy, "unspool listening");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        termination().await;
+        tracing::info!("shutting down");
+        let _ = app.0.shutdown.send(true);
+    })
+    .await?;
     Ok(())
 }

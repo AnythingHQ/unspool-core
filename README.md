@@ -25,10 +25,12 @@ curl --fail --include http://localhost:8080/v1/health
 | `UNSPOOL_ORIGIN` | Exact public browser origin. The default is `http://localhost:8080`. Use HTTPS outside loopback. |
 | `UNSPOOL_BIND` | Listen address. The default is `127.0.0.1:8080`. |
 | `UNSPOOL_WEB` | Optional path to a separate Unspool web build. Defaults to `../../web/dist`. |
+| `UNSPOOL_TRUST_PROXY` | Set to `1` behind a TLS proxy that appends the client address to `X-Forwarded-For`. The last entry is used for rate limiting. Leave unset when clients connect directly, or the header could be spoofed. |
+| `RUST_LOG` | Log filter. The default is `unspool_control=info,warn`. |
 | `UNSPOOL_STUN` | Optional single STUN discovery URL. Use a `stun:` or `stuns:` URL. |
 | `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` | Optional credentials for Google recovery. Set both and register `/v1/recovery/callback` on the configured HTTPS origin. |
 
-The checkout contains the backend. Serve the browser build from the same public origin and route `/v1/` to the service, or point `UNSPOOL_WEB` at the browser build. Run one service instance behind a TLS proxy with WebSocket support. Apply request and connection limits at the proxy. Keep credentials, auth headers, cookies, and OAuth callback query parameters out of logs.
+The checkout contains the backend. Serve the browser build from the same public origin and route `/v1/` to the service, or point `UNSPOOL_WEB` at the browser build. Run one service instance behind a TLS proxy with WebSocket support. The service rate limits per client address in memory (60 requests burst, 2 per second sustained, and a stricter 10 burst, one per two seconds for challenge, device login, and recovery start and callback; IPv6 clients are keyed by /64). Still apply connection limits at the proxy. The service handles `SIGTERM` and `Ctrl-C` by closing signaling sockets and draining in-flight requests. Logs record one line per request with the method, route pattern, status, and latency only. Never add request URIs, headers, or cookies to them.
 
 ## Protocol
 
@@ -52,7 +54,9 @@ PostgreSQL stores account and device keys, pairing records, hashed session ident
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+DATABASE_URL=postgresql://localhost/postgres cargo test --locked
 ```
+
+The integration tests use `#[sqlx::test]`: each test creates and migrates its own temporary database, so `DATABASE_URL` must name a server where the role can create databases. They cover device login and challenge replay, Nostr proof freshness and body binding, the full pairing and revocation flow, origin checks, rate limiting, live WebSocket signaling, and shutdown. CI runs the same commands against a PostgreSQL service.
 
 Live Google recovery requires a configured OAuth client. Direct transfer qualification uses the separate browser app on physical iPhone Safari and Mac Chrome over HTTPS.
