@@ -20,6 +20,19 @@ pub fn signal_message(payload: &str) -> String {
     format!("unspool signal v1\n{payload}")
 }
 
+pub fn agreement_message(agreement_key: &str) -> String {
+    format!("unspool agree v1\n{agreement_key}")
+}
+
+pub fn seal_message(payload: &str) -> String {
+    format!("unspool seal v1\n{payload}")
+}
+
+pub fn receipt_message(transfer: &str, accepted: bool) -> String {
+    let outcome = if accepted { "stored" } else { "rejected" };
+    format!("unspool receipt v1\n{transfer}\n{outcome}")
+}
+
 pub fn id(public_key: &str) -> Option<String> {
     is_hex(public_key, PUBLIC_KEY_BYTES)
         .then(|| hex::decode(public_key).ok())
@@ -85,6 +98,10 @@ mod tests {
         let public = public_key(&SECRET).unwrap();
         assert!(!verify(&public, &signal_message("x"), &signature));
         assert!(!verify(&public, &login_message("x", ""), &signature));
+        assert!(!verify(&public, &agreement_message("x"), &signature));
+        assert!(!verify(&public, &seal_message("x"), &signature));
+        assert!(!verify(&public, &receipt_message("x", true), &signature));
+        assert_ne!(receipt_message("x", true), receipt_message("x", false));
     }
 
     #[test]

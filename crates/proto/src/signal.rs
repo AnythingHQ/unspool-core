@@ -37,6 +37,18 @@ pub enum ServerMessage {
     Unavailable {
         pair: String,
     },
+    Transfer {
+        pair: String,
+        id: String,
+    },
+    Receipt {
+        pair: String,
+        id: String,
+    },
+    Cancelled {
+        pair: String,
+        id: String,
+    },
     Signal {
         pair: String,
         payload: String,
@@ -278,6 +290,31 @@ mod tests {
             text(ServerMessage::Unavailable { pair: "p".into() }),
             json!({"type":"unavailable","pair":"p"})
         );
+        for (message, kind) in [
+            (
+                ServerMessage::Transfer {
+                    pair: "p".into(),
+                    id: "t".into(),
+                },
+                "transfer",
+            ),
+            (
+                ServerMessage::Receipt {
+                    pair: "p".into(),
+                    id: "t".into(),
+                },
+                "receipt",
+            ),
+            (
+                ServerMessage::Cancelled {
+                    pair: "p".into(),
+                    id: "t".into(),
+                },
+                "cancelled",
+            ),
+        ] {
+            assert_eq!(text(message), json!({"type": kind, "pair": "p", "id": "t"}));
+        }
         assert_eq!(
             text(ServerMessage::Signal {
                 pair: "p".into(),

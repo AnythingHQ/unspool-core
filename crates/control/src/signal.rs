@@ -209,13 +209,21 @@ async fn handle(
     Ok(())
 }
 
+pub(super) async fn notify(app: &App, device: &str, message: ServerMessage) {
+    if let Some(client) = app.0.sockets.read().await.get(device) {
+        let _ = client.send.try_send(encode(message));
+    }
+}
+
 pub(super) async fn notify_revoked(app: &App, pair: &pairing::Pair) {
-    let sockets = app.0.sockets.read().await;
     for device in std::iter::once(&pair.mac).chain(pair.phone.iter()) {
-        if let Some(client) = sockets.get(device) {
-            let _ = client.send.try_send(encode(ServerMessage::Revoked {
+        notify(
+            app,
+            device,
+            ServerMessage::Revoked {
                 pair: pair.id.clone(),
-            }));
-        }
+            },
+        )
+        .await;
     }
 }

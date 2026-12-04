@@ -36,6 +36,8 @@ pub(super) struct Login {
     public_key: String,
     nonce: String,
     signature: String,
+    agreement_key: Option<String>,
+    agreement_signature: Option<String>,
 }
 
 pub(super) async fn device(
@@ -46,13 +48,31 @@ pub(super) async fn device(
     if !device::verify(&input.public_key, &signed, &input.signature) {
         return Err(AUTH);
     }
+    let agreement = match (&input.agreement_key, &input.agreement_signature) {
+        (None, None) => None,
+        (Some(key), Some(signature))
+            if seal::valid_agreement_key(key)
+                && device::verify(
+                    &input.public_key,
+                    &device::agreement_message(key),
+                    signature,
+                ) =>
+        {
+            Some(key.clone())
+        }
+        _ => return Err(AUTH),
+    };
     consume(&app, &input.nonce).await?;
     let device = device::id(&input.public_key).ok_or(BAD)?;
-    sqlx::query("INSERT INTO devices (id, public_key) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-        .bind(&device)
-        .bind(input.public_key)
-        .execute(&app.0.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO devices (id, public_key, agreement_key) VALUES ($1, $2, $3)
+         ON CONFLICT (id) DO UPDATE SET agreement_key = COALESCE(devices.agreement_key, EXCLUDED.agreement_key)",
+    )
+    .bind(&device)
+    .bind(&input.public_key)
+    .bind(&agreement)
+    .execute(&app.0.db)
+    .await?;
     let token = random(32);
     sqlx::query("INSERT INTO sessions VALUES ($1, $2, $3)")
         .bind(digest(&token))

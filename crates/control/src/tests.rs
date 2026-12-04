@@ -13,13 +13,24 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 use tower::ServiceExt;
-use unspool_proto::{device as wire, nostr as nostr_wire};
+use unspool_proto::{
+    device as wire, nostr as nostr_wire,
+    pairing::Transcript,
+    seal::{self, Envelope, Header, Manifest, Random},
+};
 
 const LOCAL: &str = "http://localhost:8080";
 
 struct Harness {
     app: App,
     router: Router,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 const STUN: &str = "stun:stun.example:3478";
@@ -33,7 +44,9 @@ impl Harness {
 
     fn build(db: PgPool, origin: &str, relay: bool) -> Self {
         let stun = relay.then(|| STUN.to_owned());
+        let dir = std::env::temp_dir().join(format!("unspool-test-{}", random(8)));
         let mut config = Config::new(db, origin.into(), stun, None, false);
+        config.mailbox = Some(mailbox::Mailbox::new(dir.clone(), 4 << 20, 6 << 20).unwrap());
         if relay {
             config.turn = Some(ice::Turn::parse(TURN_URLS, TURN_SECRET).unwrap());
         }
@@ -43,7 +56,7 @@ impl Harness {
             "/nonexistent",
             content_security_policy(origin).unwrap(),
         );
-        Self { app, router }
+        Self { app, router, dir }
     }
 
     fn call(&self, method: &'static str, path: &str) -> Call<'_> {
@@ -79,6 +92,7 @@ struct Reply {
     status: StatusCode,
     headers: HeaderMap,
     json: Value,
+    bytes: Vec<u8>,
 }
 
 impl Call<'_> {
@@ -129,17 +143,19 @@ impl Call<'_> {
         let response = self.harness.router.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
         Reply {
             status,
             headers,
             json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            bytes: bytes.to_vec(),
         }
     }
 }
 
 struct Device {
     secret: Vec<u8>,
+    agree: Vec<u8>,
     id: String,
     cookie: String,
     ip: IpAddr,
@@ -174,11 +190,15 @@ async fn challenge(harness: &Harness, ip: IpAddr) -> String {
 async fn login(harness: &Harness, ip: [u8; 4]) -> Device {
     let ip: IpAddr = ip.into();
     let secret = secret();
+    let agree = self::secret();
+    let agreement = seal::agreement_public(&agree).unwrap();
     let public = public_hex(&secret);
     let nonce = challenge(harness, ip).await;
     let signature = sign(&secret, &wire::login_message(harness.origin(), &nonce));
     let mut call = harness.call("POST", "/v1/auth/device").json(&json!({
-        "public_key": public, "nonce": nonce, "signature": signature
+        "public_key": public, "nonce": nonce, "signature": signature,
+        "agreement_key": agreement,
+        "agreement_signature": sign(&secret, &wire::agreement_message(&agreement)),
     }));
     call.ip = ip;
     let reply = call.send().await;
@@ -187,6 +207,7 @@ async fn login(harness: &Harness, ip: [u8; 4]) -> Device {
     let cookie = set.split(';').next().unwrap().to_owned();
     Device {
         secret,
+        agree,
         id: reply.json["id"].as_str().unwrap().to_owned(),
         cookie,
         ip,
@@ -994,7 +1015,7 @@ async fn public_config_advertises_whether_relay_is_available(pool: PgPool) {
         let reply = harness.call("GET", "/v1/config").send().await;
         assert_eq!(
             reply.json,
-            json!({"stun": stun, "turn": relay, "google": false})
+            json!({"stun": stun, "turn": relay, "mailbox": true, "google": false})
         );
     }
 }
@@ -1037,4 +1058,857 @@ async fn connection_reports_are_validated_and_session_bound(pool: PgPool) {
         .send()
         .await;
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+}
+
+fn bytes<const N: usize>() -> [u8; N] {
+    hex::decode(random(N)).unwrap().try_into().unwrap()
+}
+
+struct Upload {
+    id: String,
+    key: [u8; 32],
+    payload: String,
+    signature: String,
+    plain: Vec<u8>,
+    chunks: u32,
+}
+
+impl Upload {
+    fn new(
+        paired: &Paired,
+        transcript: &Transcript,
+        from: &Device,
+        to: &Device,
+        plain: Vec<u8>,
+    ) -> Self {
+        Self::at(paired, transcript, from, to, plain, now() * 1000)
+    }
+
+    fn at(
+        paired: &Paired,
+        transcript: &Transcript,
+        from: &Device,
+        to: &Device,
+        plain: Vec<u8>,
+        created: i64,
+    ) -> Self {
+        let id = random(16);
+        let random = Random {
+            file_key: bytes(),
+            eph_secret: bytes(),
+            wrap_nonce: bytes(),
+            manifest_nonce: bytes(),
+        };
+        let manifest = Manifest {
+            name: "a.bin".into(),
+            mime: "application/octet-stream".into(),
+            size: plain.len() as u64,
+            sha256: digest(&plain),
+        };
+        let header = Header {
+            id: &id,
+            pair: &paired.id,
+            from: &from.id,
+            to: &to.id,
+            created,
+        };
+        let envelope = seal::seal_envelope(
+            header,
+            &manifest,
+            transcript.agreement_for(&to.id).unwrap(),
+            &random,
+        )
+        .unwrap();
+        let payload = envelope.encode();
+        Self {
+            signature: from.sign(&wire::seal_message(&payload)),
+            chunks: envelope.chunks,
+            key: random.file_key,
+            id,
+            payload,
+            plain,
+        }
+    }
+
+    fn chunk(&self, index: u32) -> Vec<u8> {
+        let part = self
+            .plain
+            .chunks(seal::CHUNK)
+            .nth(index as usize)
+            .unwrap_or(&[]);
+        seal::seal_chunk(&self.key, &self.id, index, self.chunks, part).unwrap()
+    }
+
+    fn body(&self) -> Value {
+        json!({"payload": self.payload, "signature": self.signature})
+    }
+}
+
+fn data(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7) as u8).collect()
+}
+
+async fn transcript_of(harness: &Harness, paired: &Paired) -> Transcript {
+    let listed = harness
+        .call("GET", "/v1/pairs")
+        .session(&paired.mac)
+        .send()
+        .await;
+    Transcript::decode(listed.json[0]["transcript"].as_str().unwrap()).unwrap()
+}
+
+async fn create(harness: &Harness, from: &Device, upload: &Upload) -> Reply {
+    harness
+        .call("POST", "/v1/transfers")
+        .session(from)
+        .json(&upload.body())
+        .send()
+        .await
+}
+
+async fn put(harness: &Harness, who: &Device, id: &str, index: u32, body: &[u8]) -> Reply {
+    harness
+        .call("PUT", &format!("/v1/transfers/{id}/chunks/{index}"))
+        .session(who)
+        .raw(body)
+        .send()
+        .await
+}
+
+async fn fetch(harness: &Harness, who: &Device, id: &str, index: u32) -> Reply {
+    harness
+        .call("GET", &format!("/v1/transfers/{id}/chunks/{index}"))
+        .session(who)
+        .send()
+        .await
+}
+
+async fn detail(harness: &Harness, who: &Device, id: &str) -> Reply {
+    harness
+        .call("GET", &format!("/v1/transfers/{id}"))
+        .session(who)
+        .send()
+        .await
+}
+
+fn blob_files(harness: &Harness) -> usize {
+    fn count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.path().is_dir() {
+                        count(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+    }
+    count(&harness.dir)
+}
+
+#[sqlx::test]
+async fn a_transfer_survives_resume_and_is_opened_only_by_its_receiver(pool: PgPool) {
+    let (harness, port, _server) = serve(pool, false).await;
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let mut mac_socket = connect(port, &paired.mac).await;
+    let mut phone_socket = connect(port, &paired.phone).await;
+    let plain = data(seal::CHUNK * 2 + 100);
+    let upload = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        plain.clone(),
+    );
+    let id = upload.id.clone();
+    assert_eq!(upload.chunks, 3);
+
+    assert_eq!(
+        create(&harness, &paired.phone, &upload).await.status,
+        StatusCode::OK
+    );
+    for index in [0, 2] {
+        let reply = put(&harness, &paired.phone, &id, index, &upload.chunk(index)).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    }
+    let repeat = put(&harness, &paired.phone, &id, 0, &upload.chunk(0)).await;
+    assert_eq!(repeat.status, StatusCode::NO_CONTENT);
+    let progress = detail(&harness, &paired.phone, &id).await;
+    assert_eq!(progress.json["state"], "uploading");
+    assert_eq!(progress.json["received"], json!([0, 2]));
+    let inbox = harness
+        .call("GET", "/v1/transfers")
+        .session(&paired.mac)
+        .send()
+        .await;
+    assert_eq!(inbox.json["inbox"], json!([]));
+    assert_eq!(
+        fetch(&harness, &paired.mac, &id, 1).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let last = put(&harness, &paired.phone, &id, 1, &upload.chunk(1)).await;
+    assert_eq!(last.status, StatusCode::NO_CONTENT);
+    let note = hear(&mut mac_socket).await;
+    assert_eq!(
+        note,
+        json!({"type": "transfer", "pair": paired.id, "id": id})
+    );
+
+    let inbox = harness
+        .call("GET", "/v1/transfers")
+        .session(&paired.mac)
+        .send()
+        .await;
+    let entry = &inbox.json["inbox"][0];
+    assert_eq!(entry["state"], "ready");
+    let payload = entry["payload"].as_str().unwrap();
+    let signature = entry["signature"].as_str().unwrap();
+    let sender_key = transcript.key_for(&paired.phone.id).unwrap();
+    assert!(wire::verify(
+        sender_key,
+        &wire::seal_message(payload),
+        signature
+    ));
+    let envelope = Envelope::decode(payload).unwrap();
+    let route = seal::Route {
+        pair: &paired.id,
+        from: &paired.phone.id,
+        to: &paired.mac.id,
+    };
+    assert!(envelope.matches(route, now() * 1000));
+    assert_eq!(
+        envelope.open(&paired.phone.agree),
+        None,
+        "sender cannot reopen"
+    );
+    let (key, manifest) = envelope.open(&paired.mac.agree).unwrap();
+    let mut assembled = Vec::new();
+    for index in 0..envelope.chunks {
+        let reply = fetch(&harness, &paired.mac, &id, index).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assembled
+            .extend(seal::open_chunk(&key, &id, index, envelope.chunks, &reply.bytes).unwrap());
+    }
+    assert_eq!(assembled, plain);
+    assert_eq!(digest(&assembled), manifest.sha256);
+    assert_eq!(
+        fetch(&harness, &paired.phone, &id, 0).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let accepted =
+        json!({"accepted": true, "signature": paired.mac.sign(&wire::receipt_message(&id, true))});
+    let post = |body: &Value| {
+        harness
+            .call("POST", &format!("/v1/transfers/{id}/receipt"))
+            .session(&paired.mac)
+            .json(body)
+            .send()
+    };
+    assert_eq!(post(&accepted).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(post(&accepted).await.status, StatusCode::CONFLICT);
+    let note = hear(&mut phone_socket).await;
+    assert_eq!(
+        note,
+        json!({"type": "receipt", "pair": paired.id, "id": id})
+    );
+    let outbox = harness
+        .call("GET", "/v1/transfers")
+        .session(&paired.phone)
+        .send()
+        .await;
+    let settled = &outbox.json["outbox"][0];
+    assert_eq!(settled["state"], "delivered");
+    let mac_key = transcript.key_for(&paired.mac.id).unwrap();
+    assert!(wire::verify(
+        mac_key,
+        &wire::receipt_message(&id, true),
+        settled["receipt"].as_str().unwrap()
+    ));
+    assert_eq!(blob_files(&harness), 0);
+    assert_eq!(
+        fetch(&harness, &paired.mac, &id, 0).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[sqlx::test]
+async fn transfers_work_in_both_directions_and_support_empty_files(pool: PgPool) {
+    let harness = Harness::new(pool, LOCAL);
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let upload = Upload::new(&paired, &transcript, &paired.mac, &paired.phone, Vec::new());
+    assert_eq!(
+        create(&harness, &paired.mac, &upload).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(upload.chunks, 1);
+    let reply = put(&harness, &paired.mac, &upload.id, 0, &upload.chunk(0)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let inbox = harness
+        .call("GET", "/v1/transfers")
+        .session(&paired.phone)
+        .send()
+        .await;
+    assert_eq!(inbox.json["inbox"][0]["id"], upload.id);
+}
+
+#[sqlx::test]
+async fn transfer_access_is_limited_to_the_right_party_and_state(pool: PgPool) {
+    let harness = Harness::new(pool, LOCAL);
+    let paired = pair(&harness).await;
+    let thief = login(&harness, [10, 0, 4, 9]).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let upload = Upload::new(&paired, &transcript, &paired.phone, &paired.mac, data(3000));
+    let id = upload.id.clone();
+
+    let anonymous = harness
+        .call("POST", "/v1/transfers")
+        .json(&upload.body())
+        .send()
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        create(&harness, &paired.phone, &upload).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        create(&harness, &paired.phone, &upload).await.status,
+        StatusCode::CONFLICT
+    );
+
+    let early = harness
+        .call("POST", &format!("/v1/transfers/{id}/receipt"))
+        .session(&paired.mac)
+        .json(&json!({"accepted": true, "signature": paired.mac.sign(&wire::receipt_message(&id, true))}))
+        .send()
+        .await;
+    assert_eq!(
+        early.status,
+        StatusCode::CONFLICT,
+        "nothing to acknowledge yet"
+    );
+    assert_eq!(
+        put(&harness, &paired.mac, &id, 0, &upload.chunk(0))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(&harness, &thief, &id, 0, &upload.chunk(0)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        detail(&harness, &thief, &id).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fetch(&harness, &thief, &id, 0).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let stolen = harness
+        .call("DELETE", &format!("/v1/transfers/{id}"))
+        .session(&thief)
+        .send()
+        .await;
+    assert_eq!(stolen.status, StatusCode::NOT_FOUND);
+
+    let short = upload.chunk(0)[..10].to_vec();
+    assert_eq!(
+        put(&harness, &paired.phone, &id, 0, &short).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        put(&harness, &paired.phone, &id, 1, &upload.chunk(0))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(&harness, &paired.phone, &id, 0, &upload.chunk(0))
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+
+    let wrong_key = json!({"accepted": true, "signature": paired.phone.sign(&wire::receipt_message(&id, true))});
+    let wrong_outcome =
+        json!({"accepted": true, "signature": paired.mac.sign(&wire::receipt_message(&id, false))});
+    for body in [wrong_key, wrong_outcome] {
+        let reply = harness
+            .call("POST", &format!("/v1/transfers/{id}/receipt"))
+            .session(&paired.mac)
+            .json(&body)
+            .send()
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    }
+    let sender_receipt = harness
+        .call("POST", &format!("/v1/transfers/{id}/receipt"))
+        .session(&paired.phone)
+        .json(&json!({"accepted": true, "signature": paired.phone.sign(&wire::receipt_message(&id, true))}))
+        .send()
+        .await;
+    assert_eq!(sender_receipt.status, StatusCode::NOT_FOUND);
+
+    let rejected = json!({"accepted": false, "signature": paired.mac.sign(&wire::receipt_message(&id, false))});
+    let reply = harness
+        .call("POST", &format!("/v1/transfers/{id}/receipt"))
+        .session(&paired.mac)
+        .json(&rejected)
+        .send()
+        .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    let outbox = harness
+        .call("GET", "/v1/transfers")
+        .session(&paired.phone)
+        .send()
+        .await;
+    assert_eq!(outbox.json["outbox"][0]["state"], "failed");
+}
+
+#[sqlx::test]
+async fn new_transfers_are_validated_before_anything_is_stored(pool: PgPool) {
+    let harness = Harness::new(pool.clone(), LOCAL);
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let mut forged = Upload::new(&paired, &transcript, &paired.phone, &paired.mac, data(10));
+    forged.signature = paired.mac.sign(&wire::seal_message(&forged.payload));
+    assert_eq!(
+        create(&harness, &paired.phone, &forged).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let reversed = Upload::new(&paired, &transcript, &paired.mac, &paired.phone, data(10));
+    assert_eq!(
+        create(&harness, &paired.phone, &reversed).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let stale = Upload::at(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(10),
+        now() * 1000 - 600_000,
+    );
+    assert_eq!(
+        create(&harness, &paired.phone, &stale).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let huge = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(4 << 20),
+    );
+    assert_eq!(
+        create(&harness, &paired.phone, &huge).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    for body in [
+        json!({"payload": "{}", "signature": "0".repeat(128)}),
+        json!({"payload": "x".repeat(9000), "signature": "0".repeat(128)}),
+        json!({"payload": "{}", "signature": "short"}),
+    ] {
+        let reply = harness
+            .call("POST", "/v1/transfers")
+            .session(&paired.phone)
+            .json(&body)
+            .send()
+            .await;
+        assert!(reply.status.is_client_error(), "{}", reply.status);
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+}
+
+#[sqlx::test]
+async fn pending_transfers_are_limited_per_receiver(pool: PgPool) {
+    let harness = Harness::new(pool.clone(), LOCAL);
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let big = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(3 << 20),
+    );
+    assert_eq!(
+        create(&harness, &paired.phone, &big).await.status,
+        StatusCode::OK
+    );
+    let second = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(3 << 20),
+    );
+    assert_eq!(
+        create(&harness, &paired.phone, &second).await.status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let small = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(1 << 20),
+    );
+    assert_eq!(
+        create(&harness, &paired.phone, &small).await.status,
+        StatusCode::OK
+    );
+
+    let cancel = harness
+        .call("DELETE", &format!("/v1/transfers/{}", big.id))
+        .session(&paired.phone)
+        .send()
+        .await;
+    assert_eq!(cancel.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        create(&harness, &paired.phone, &second).await.status,
+        StatusCode::OK
+    );
+
+    sqlx::query(
+        "INSERT INTO transfers (id, pair, sender, receiver, payload, signature, bytes, chunks, state, created_at, expires)
+         SELECT md5(g::text) || md5(g::text || 'x'), $1, $2, $3, '', '', 1, 1, 'ready', 0, $4 FROM generate_series(1, 50) g",
+    )
+    .bind(&paired.id)
+    .bind(&paired.phone.id)
+    .bind(&paired.mac.id)
+    .bind(now() + 1000)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let crowded = Upload::new(&paired, &transcript, &paired.phone, &paired.mac, data(1));
+    assert_eq!(
+        create(&harness, &paired.phone, &crowded).await.status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[sqlx::test]
+async fn cancelling_stops_uploads_and_frees_storage(pool: PgPool) {
+    let harness = Harness::new(pool, LOCAL);
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let upload = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(seal::CHUNK + 5),
+    );
+    create(&harness, &paired.phone, &upload).await;
+    put(&harness, &paired.phone, &upload.id, 0, &upload.chunk(0)).await;
+    assert_eq!(blob_files(&harness), 1);
+    let path = format!("/v1/transfers/{}", upload.id);
+    assert_eq!(
+        harness
+            .call("DELETE", &path)
+            .session(&paired.mac)
+            .send()
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        harness
+            .call("DELETE", &path)
+            .session(&paired.phone)
+            .send()
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        harness
+            .call("DELETE", &path)
+            .session(&paired.phone)
+            .send()
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(blob_files(&harness), 0);
+    assert_eq!(
+        put(&harness, &paired.phone, &upload.id, 1, &upload.chunk(1))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        detail(&harness, &paired.mac, &upload.id).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let outbox = harness
+        .call("GET", "/v1/transfers")
+        .session(&paired.phone)
+        .send()
+        .await;
+    assert_eq!(outbox.json["outbox"], json!([]));
+}
+
+#[sqlx::test]
+async fn revoking_or_deleting_a_pairing_discards_pending_transfers(pool: PgPool) {
+    let harness = Harness::new(pool.clone(), LOCAL);
+    let first = pair(&harness).await;
+    let transcript = transcript_of(&harness, &first).await;
+    let upload = Upload::new(
+        &first,
+        &transcript,
+        &first.phone,
+        &first.mac,
+        data(seal::CHUNK + 5),
+    );
+    create(&harness, &first.phone, &upload).await;
+    put(&harness, &first.phone, &upload.id, 0, &upload.chunk(0)).await;
+    assert_eq!(blob_files(&harness), 1);
+    harness
+        .call("POST", &format!("/v1/pairs/{}/revoke", first.id))
+        .session(&first.mac)
+        .send()
+        .await;
+    assert_eq!(blob_files(&harness), 0);
+    assert_eq!(
+        detail(&harness, &first.phone, &upload.id).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        put(&harness, &first.phone, &upload.id, 1, &upload.chunk(1))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+
+    let second = pair(&harness).await;
+    let transcript = transcript_of(&harness, &second).await;
+    let upload = Upload::new(
+        &second,
+        &transcript,
+        &second.phone,
+        &second.mac,
+        data(seal::CHUNK + 5),
+    );
+    create(&harness, &second.phone, &upload).await;
+    put(&harness, &second.phone, &upload.id, 0, &upload.chunk(0)).await;
+    assert_eq!(blob_files(&harness), 1);
+    let removed = nostr_call(
+        &harness,
+        &second.phone,
+        7,
+        "/v1/auth/delete-account",
+        json!({}),
+    )
+    .await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT);
+    assert_eq!(blob_files(&harness), 0);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[sqlx::test]
+async fn expired_transfers_and_orphaned_files_are_collected(pool: PgPool) {
+    let harness = Harness::new(pool.clone(), LOCAL);
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let stale = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(seal::CHUNK + 5),
+    );
+    let live = Upload::new(
+        &paired,
+        &transcript,
+        &paired.phone,
+        &paired.mac,
+        data(seal::CHUNK + 5),
+    );
+    for upload in [&stale, &live] {
+        create(&harness, &paired.phone, upload).await;
+        put(&harness, &paired.phone, &upload.id, 0, &upload.chunk(0)).await;
+    }
+    sqlx::query("UPDATE transfers SET expires = 0 WHERE id = $1")
+        .bind(&stale.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    mailbox::expire(&harness.app).await;
+    assert_eq!(blob_files(&harness), 1);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM transfers")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    let orphan = harness.dir.join(random(16)).join(random(16));
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("0"), b"x").unwrap();
+    let foreign = harness.dir.join("keep-me");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("note"), b"x").unwrap();
+    mailbox::sweep(&harness.app).await;
+    assert!(!orphan.exists());
+    assert!(
+        foreign.join("note").exists(),
+        "unrelated files are never touched"
+    );
+    assert_eq!(blob_files(&harness), 2);
+    let kept = fetch(&harness, &paired.mac, &live.id, 0).await;
+    assert_eq!(kept.status, StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn agreement_keys_must_be_proven_and_cannot_be_swapped(pool: PgPool) {
+    let harness = Harness::new(pool.clone(), LOCAL);
+    let secret = secret();
+    let public = public_hex(&secret);
+    let agree = seal::agreement_public(&bytes::<32>()).unwrap();
+    let attempt = |key: Option<&str>, signature: Option<String>| {
+        let harness = &harness;
+        let secret = &secret;
+        let public = public.clone();
+        let key = key.map(str::to_owned);
+        async move {
+            let nonce = challenge(harness, [10, 0, 5, 1].into()).await;
+            let mut body = json!({
+                "public_key": public, "nonce": nonce,
+                "signature": sign(secret, &wire::login_message(harness.origin(), &nonce)),
+            });
+            if let Some(key) = key {
+                body["agreement_key"] = json!(key);
+            }
+            if let Some(signature) = signature {
+                body["agreement_signature"] = json!(signature);
+            }
+            harness
+                .call("POST", "/v1/auth/device")
+                .json(&body)
+                .send()
+                .await
+        }
+    };
+    let proof = |key: &str| sign(&secret, &wire::agreement_message(key));
+    assert_eq!(
+        attempt(Some(&agree), None).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        attempt(None, Some(proof(&agree))).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        attempt(Some(&agree), Some(proof("other"))).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let zero = "0".repeat(64);
+    assert_eq!(
+        attempt(Some(&zero), Some(proof(&zero))).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let foreign = sign(&self::secret(), &wire::agreement_message(&agree));
+    assert_eq!(
+        attempt(Some(&agree), Some(foreign)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        attempt(Some(&agree), Some(proof(&agree))).await.status,
+        StatusCode::OK
+    );
+
+    let other = seal::agreement_public(&bytes::<32>()).unwrap();
+    assert_eq!(
+        attempt(Some(&other), Some(proof(&other))).await.status,
+        StatusCode::OK
+    );
+    let stored: String = sqlx::query_scalar("SELECT agreement_key FROM devices")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, agree, "the first registered key is permanent");
+}
+
+#[sqlx::test]
+async fn pairing_requires_agreement_keys_from_both_devices(pool: PgPool) {
+    let harness = Harness::new(pool, LOCAL);
+    let mac = login(&harness, [10, 0, 6, 1]).await;
+    let secret = secret();
+    let nonce = challenge(&harness, [10, 0, 6, 2].into()).await;
+    let reply = harness
+        .call("POST", "/v1/auth/device")
+        .from([10, 0, 6, 2])
+        .json(&json!({
+            "public_key": public_hex(&secret), "nonce": nonce,
+            "signature": sign(&secret, &wire::login_message(harness.origin(), &nonce)),
+        }))
+        .send()
+        .await;
+    let bare = Device {
+        secret,
+        agree: Vec::new(),
+        id: reply.json["id"].as_str().unwrap().to_owned(),
+        cookie: reply.headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned(),
+        ip: [10, 0, 6, 2].into(),
+    };
+    let slot = harness.call("POST", "/v1/pairs").session(&mac).send().await;
+    let claim = nostr_call(
+        &harness,
+        &bare,
+        7,
+        "/v1/pairs/claim",
+        json!({"id": slot.json["id"], "capability": slot.json["capability"], "mac": mac.id, "phone": bare.id}),
+    )
+    .await;
+    assert_eq!(claim.status, StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test]
+async fn mailbox_endpoints_are_unavailable_when_storage_is_not_configured(pool: PgPool) {
+    let harness = Harness::new(pool.clone(), LOCAL);
+    let paired = pair(&harness).await;
+    let transcript = transcript_of(&harness, &paired).await;
+    let upload = Upload::new(&paired, &transcript, &paired.phone, &paired.mac, data(10));
+    let mut config = Config::new(pool, LOCAL.into(), None, None, false);
+    config.mailbox = None;
+    let app = App(Arc::new(config));
+    let bare = Harness {
+        router: router(
+            app.clone(),
+            "/nonexistent",
+            content_security_policy(LOCAL).unwrap(),
+        ),
+        app,
+        dir: harness.dir.join("unused"),
+    };
+    let reply = bare
+        .call("POST", "/v1/transfers")
+        .session(&paired.phone)
+        .json(&upload.body())
+        .send()
+        .await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
 }

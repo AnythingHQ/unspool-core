@@ -1,6 +1,6 @@
 # Unspool Core
 
-Unspool Core is the Rust control service for browser-to-browser file transfers. It authenticates devices, remembers approved pairings, and exchanges signed WebRTC connection messages. The browsers transfer the files directly. File writes, verification, and receipts run on the receiving device.
+Unspool Core is the Rust control service for browser-to-browser file transfers. It authenticates devices, remembers approved pairings, and exchanges signed WebRTC connection messages. When both devices are online the browsers transfer the files directly. When the receiver is offline, an encrypted mailbox holds the file until it returns. File writes, verification, and receipts run on the receiving device.
 
 ## Workspace
 
@@ -45,6 +45,9 @@ curl --fail --include http://localhost:8080/v1/health
 | `UNSPOOL_TRUST_PROXY` | Set to `1` behind a TLS proxy that appends the client address to `X-Forwarded-For`. The last entry is used for rate limiting. Leave unset when clients connect directly, or the header could be spoofed. |
 | `RUST_LOG` | Log filter. The default is `unspool_control=info,warn`. |
 | `UNSPOOL_TURN_URLS` and `UNSPOOL_TURN_SECRET` | Optional relay fallback. Set both. The URLs are one to four comma-separated `turn:` or `turns:` URLs. The secret is the coturn `static-auth-secret` and must be at least 32 characters. |
+| `UNSPOOL_MAILBOX_DIR` | Optional directory for encrypted mailbox chunks. Setting it enables the mailbox. Put it on a volume with space for the quota. |
+| `UNSPOOL_MAILBOX_MAX_BYTES` | Largest transfer, counting encryption overhead. The default is 1 GiB and the ceiling is 4 GiB. |
+| `UNSPOOL_MAILBOX_QUOTA_BYTES` | Pending bytes allowed per receiving device. The default is 2 GiB and it cannot be below the largest transfer. A device may hold at most 50 pending transfers. |
 | `UNSPOOL_STUN` | Optional single STUN discovery URL. Use a `stun:` or `stuns:` URL. |
 | `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` | Optional credentials for Google recovery. Set both and register `/v1/recovery/callback` on the configured HTTPS origin. |
 
@@ -62,12 +65,35 @@ The checkout contains the backend. Serve the browser build from the same public 
 | `POST /v1/pairs/{id}/revoke`, `POST /v1/pairs/account`, `POST /v1/pairs/revoke-account` | Revoke by device or manage pairings through account authority. |
 | `GET /v1/signal` | Authenticated WebSocket for presence, short leases, and signed SDP offers and answers. Direct candidate types are always accepted. `relay` candidates are accepted only when TURN is configured. |
 | `GET /v1/ice` | STUN and TURN servers for a device with an active pairing. TURN credentials are ephemeral, valid for one hour, and unique per device. |
+| `GET /v1/transfers`, `POST /v1/transfers` | List a device's inbox (ready transfers) and outbox, or create a transfer from a signed sealed envelope. |
+| `GET /v1/transfers/{id}`, `DELETE /v1/transfers/{id}` | Read a transfer with the chunk indexes already stored, which is how an upload resumes, or let the sender cancel it. |
+| `PUT /v1/transfers/{id}/chunks/{index}`, `GET /v1/transfers/{id}/chunks/{index}` | The sender stores one encrypted chunk, idempotently. The receiver downloads it. |
+| `POST /v1/transfers/{id}/receipt` | The receiver confirms with a device signature that it stored or rejected the file. The service then deletes the chunks. |
 | `POST /v1/connections` | Records a connection outcome (`connected` or `failed`, the path `lan`, `direct`, or `relay`, and setup time in milliseconds) so the share of relayed transfers can be measured. Devices and pairings are never logged with it. |
 | `/v1/recovery/*` | Optional Google OpenID Connect flow for linking, retrieving, or removing an encrypted Nostr key backup. The recovery code is handled by the browser. |
 
 Device session proofs sign `unspool device v1`, the exact browser origin, and the nonce, joined by newline characters. Pair approvals and SDP messages sign the exact JSON string prefixed by `unspool pair v1\n` or `unspool signal v1\n`. The device signature wire format is lowercase hexadecimal over the raw P-256 signature halves. Account proofs use NIP-98 with a hash of the exact request body and a single-use nonce. [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md)
 
-PostgreSQL stores account and device keys, pairing records, hashed session identifiers, and optional encrypted backups. Signaling and presence live in memory. There is no server-side media storage.
+PostgreSQL stores account and device keys, pairing records, hashed session identifiers, transfer metadata, and optional encrypted backups. Signaling and presence live in memory. The only file data the service ever holds is the encrypted mailbox chunks described below.
+
+## Mailbox for offline receivers
+
+A transfer to a device that is closed, asleep, or offline is sealed on the sender and held by the service until the receiver collects it. The service cannot read it.
+
+Each device registers an X25519 agreement key at login, signed by its device key. The first registered key is permanent. Pairing records both agreement keys in the transcript that both devices sign, so a sender reads the receiver's key from something the service cannot alter. Pairs created before this change must be repeated.
+
+To send, the sender:
+
+1. Picks a random file key and wraps it to the receiver's agreement key with an ephemeral X25519 exchange, HKDF-SHA256, and XChaCha20-Poly1305. The wrap is bound to the transfer id, pair, sender, and receiver.
+2. Seals a manifest (name, type, size, SHA-256) under the file key, and signs the whole envelope with its device key. The service learns only ids, sizes, and timing. Receivers check the signature against the sender key in the pairing transcript and ignore anything else.
+3. Encrypts each 1 MiB chunk with XChaCha20-Poly1305. The transfer id, chunk index, and chunk count are authenticated data, so chunks cannot be reordered, dropped from the end, or moved between transfers.
+4. Creates the transfer, then uploads chunks in any order. `GET /v1/transfers/{id}` lists the stored indexes, and re-uploading a stored chunk is a no-op, so an interrupted upload resumes.
+
+The transfer becomes `ready` when every chunk is stored, and the receiver's open signaling socket gets a `transfer` message. A receiver that was offline lists `GET /v1/transfers` when it returns. After decrypting and checking the SHA-256 from the manifest, the receiver posts a signed receipt, the service deletes the chunks, and the sender's socket gets a `receipt` message. A rejected receipt marks the transfer `failed`.
+
+Transfers expire after 72 hours whether or not they completed, and the sweeper also removes any chunk directory the database does not know about. Revoking a pairing, removing an account, or cancelling a transfer deletes its chunks immediately. A closed laptop on battery will usually pick files up when it wakes, not while it sleeps.
+
+Chunks are stored on the local filesystem, so a single instance owns the mailbox. Add disk monitoring: the quotas bound each receiver, not the whole volume.
 
 ## TURN fallback
 

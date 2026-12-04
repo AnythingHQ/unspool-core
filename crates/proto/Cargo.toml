@@ -6,12 +6,15 @@ rust-version.workspace = true
 
 [dependencies]
 base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 hex.workspace = true
+hkdf = "0.12"
 k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
 
 [dev-dependencies]
 secp256k1 = "0.30"

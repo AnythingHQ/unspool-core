@@ -70,6 +70,15 @@ pub(super) async fn create(
     ))
 }
 
+async fn device_keys(app: &App, id: &str) -> Result<(String, Option<String>)> {
+    Ok(sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT public_key, agreement_key FROM devices WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.0.db)
+    .await?)
+}
+
 pub(super) async fn claim(
     State(app): State<App>,
     headers: HeaderMap,
@@ -85,14 +94,12 @@ pub(super) async fn claim(
     if pair.mac != input.mac || pair.revoked || pair.expires < now() {
         return Err(MISSING);
     }
-    let mac_key = sqlx::query_scalar::<_, String>("SELECT public_key FROM devices WHERE id = $1")
-        .bind(&pair.mac)
-        .fetch_one(&app.0.db)
-        .await?;
-    let phone_key = sqlx::query_scalar::<_, String>("SELECT public_key FROM devices WHERE id = $1")
-        .bind(&phone)
-        .fetch_one(&app.0.db)
-        .await?;
+    let (mac_key, Some(mac_agree)) = device_keys(&app, &pair.mac).await? else {
+        return Err(BAD);
+    };
+    let (phone_key, Some(phone_agree)) = device_keys(&app, &phone).await? else {
+        return Err(BAD);
+    };
     let capability_hash = digest(&input.capability);
     let transcript = Transcript {
         version: Transcript::VERSION,
@@ -102,6 +109,8 @@ pub(super) async fn claim(
         phone: phone.clone(),
         mac_key,
         phone_key,
+        mac_agree,
+        phone_agree,
         capability_hash: capability_hash.clone(),
         expires: pair.expires,
     }
@@ -193,6 +202,7 @@ pub(super) async fn revoke(
         .bind(&id)
         .execute(&app.0.db)
         .await?;
+    mailbox::cancel_pair(&app, &pair.id).await;
     signal::notify_revoked(&app, &pair).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -217,6 +227,7 @@ pub(super) async fn revoke_account(
         .bind(&pair.id)
         .execute(&app.0.db)
         .await?;
+    mailbox::cancel_pair(&app, &pair.id).await;
     signal::notify_revoked(&app, &pair).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -254,6 +265,7 @@ pub(super) async fn delete_account(
         .await?;
     transaction.commit().await?;
     for pair in removed {
+        mailbox::cancel_pair(&app, &pair.id).await;
         signal::notify_revoked(&app, &pair).await;
     }
     Ok(StatusCode::NO_CONTENT)

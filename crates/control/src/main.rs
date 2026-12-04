@@ -1,11 +1,13 @@
 mod auth;
 mod ice;
 mod limit;
+mod mailbox;
 mod pairing;
 mod recovery;
 mod signal;
 #[cfg(test)]
 mod tests;
+mod transfers;
 
 use axum::{
     Json, Router,
@@ -13,7 +15,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use rand::{RngCore, rngs::OsRng};
 use serde_json::json;
@@ -27,7 +29,7 @@ use std::{
 };
 use tokio::sync::{RwLock, watch};
 use tower_http::{services::ServeDir, set_header::SetResponseHeaderLayer};
-use unspool_proto::{digest, is_hex};
+use unspool_proto::{digest, is_hex, seal};
 
 #[derive(Clone)]
 struct App(Arc<Config>);
@@ -37,6 +39,7 @@ struct Config {
     origin: String,
     stun: Option<String>,
     turn: Option<ice::Turn>,
+    mailbox: Option<mailbox::Mailbox>,
     google: Option<recovery::Google>,
     sockets: RwLock<HashMap<String, signal::Client>>,
     limiter: limit::Limiter,
@@ -59,6 +62,7 @@ impl Config {
             origin,
             stun,
             turn: None,
+            mailbox: None,
             google,
             sockets: RwLock::new(HashMap::new()),
             limiter: limit::Limiter::default(),
@@ -143,6 +147,10 @@ const GENERAL: limit::Rate = limit::Rate {
     burst: 60.0,
     per_second: 2.0,
 };
+const BULK: limit::Rate = limit::Rate {
+    burst: 120.0,
+    per_second: 20.0,
+};
 /// Unauthenticated routes that write a row or start an OAuth flow.
 const STRICT: limit::Rate = limit::Rate {
     burst: 10.0,
@@ -167,16 +175,18 @@ fn client_address(app: &App, req: &Request) -> Option<IpAddr> {
 }
 
 async fn throttle(State(app): State<App>, req: Request, next: Next) -> Response {
-    let strict = matches!(
-        route(&req),
-        "/v1/auth/challenge" | "/v1/auth/device" | "/v1/recovery/start" | "/v1/recovery/callback"
-    );
+    let (class, rate) = match route(&req) {
+        "/v1/auth/challenge"
+        | "/v1/auth/device"
+        | "/v1/recovery/start"
+        | "/v1/recovery/callback" => ("strict", STRICT),
+        "/v1/transfers/{id}/chunks/{index}" => ("bulk", BULK),
+        _ => ("general", GENERAL),
+    };
     let key = format!(
-        "{}:{}",
-        if strict { "strict" } else { "general" },
+        "{class}:{}",
         client_address(&app, &req).map_or_else(|| "unknown".into(), limit::client_key)
     );
-    let rate = if strict { STRICT } else { GENERAL };
     match app.0.limiter.check(&key, rate, Instant::now()) {
         Ok(()) => next.run(req).await,
         Err(retry) => {
@@ -209,6 +219,7 @@ async fn config(State(app): State<App>) -> Json<serde_json::Value> {
     Json(json!({
         "stun": app.0.stun,
         "turn": app.0.turn.is_some(),
+        "mailbox": app.0.mailbox.is_some(),
         "google": app.0.google.is_some()
     }))
 }
@@ -220,8 +231,14 @@ async fn health(State(app): State<App>) -> Result<StatusCode> {
 
 async fn expire(app: App) {
     let mut interval = tokio::time::interval(Duration::from_secs(60));
+    let mut ticks = 0u32;
     loop {
         interval.tick().await;
+        ticks = ticks.wrapping_add(1);
+        mailbox::expire(&app).await;
+        if ticks % 10 == 1 {
+            mailbox::sweep(&app).await;
+        }
         for query in [
             "DELETE FROM challenges WHERE expires < $1",
             "DELETE FROM sessions WHERE expires < $1",
@@ -276,6 +293,18 @@ fn api(app: &App) -> Router<App> {
         .route("/config", get(config))
         .route("/health", get(health))
         .route("/ice", get(ice::config))
+        .route("/transfers", get(transfers::list).post(transfers::create))
+        .route(
+            "/transfers/{id}",
+            get(transfers::get).delete(transfers::cancel),
+        )
+        .route("/transfers/{id}/receipt", post(transfers::receipt))
+        .route(
+            "/transfers/{id}/chunks/{index}",
+            put(transfers::put_chunk)
+                .get(transfers::get_chunk)
+                .layer(DefaultBodyLimit::max(seal::CHUNK + seal::TAG)),
+        )
         .route("/connections", post(ice::report))
         .route("/auth/challenge", post(auth::challenge))
         .route("/auth/device", post(auth::device))
@@ -374,14 +403,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let google = recovery::Google::from_env(&origin)?;
     let mut config = Config::new(db, origin, stun, google, trust_proxy);
     config.turn = ice::Turn::from_env()?;
+    config.mailbox = mailbox::Mailbox::from_env()?;
     let relay = config.turn.is_some();
+    let mailbox = config.mailbox.is_some();
     let app = App(Arc::new(config));
     tokio::spawn(expire(app.clone()));
     let web = std::env::var("UNSPOOL_WEB").unwrap_or_else(|_| "../../web/dist".into());
     let router = router(app.clone(), &web, csp);
     let bind = std::env::var("UNSPOOL_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!(%bind, trust_proxy, relay, "unspool listening");
+    tracing::info!(%bind, trust_proxy, relay, mailbox, "unspool listening");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
