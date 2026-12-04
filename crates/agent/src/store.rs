@@ -20,6 +20,13 @@ impl Home {
         if let Some(dir) = std::env::var_os("UNSPOOL_AGENT_DIR") {
             return Ok(Self(dir.into()));
         }
+        if cfg!(windows) {
+            let base = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .context("APPDATA is not set")?;
+            return Ok(Self(base.join("Unspool")));
+        }
         let home = home_dir()?;
         Ok(Self(if cfg!(target_os = "macos") {
             home.join("Library/Application Support/Unspool")
@@ -47,6 +54,7 @@ impl Home {
 
 pub fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .context("HOME is not set")
@@ -56,22 +64,39 @@ pub fn default_dest() -> Result<PathBuf> {
     Ok(home_dir()?.join("Downloads/Unspool"))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let dir = path.parent().context("path has no parent")?;
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(dir)?;
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(unix)]
+fn private_file(options: &mut fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn private_file(_: &mut fs::OpenOptions) {}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("path has no parent")?;
+    private_dir(dir)?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    private_file(&mut options);
+    let mut file = options.open(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&tmp, path)?;
@@ -143,6 +168,7 @@ fn decode(value: &str) -> Result<[u8; 32]> {
         .context("identity holds an invalid key")
 }
 
+#[cfg(unix)]
 fn check_private(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = fs::metadata(path)?.permissions().mode();
@@ -152,6 +178,11 @@ fn check_private(path: &Path) -> Result<()> {
             path.display()
         );
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private(_: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -231,7 +262,6 @@ mod tests {
 
     #[test]
     fn identity_is_created_once_and_kept_private() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = Home::at(dir.path().join("agent"));
         let first = Identity::load_or_create(&home).unwrap();
@@ -239,12 +269,17 @@ mod tests {
         assert_eq!(first.id, again.id);
         assert_eq!(first.agreement_key, again.agreement_key);
         assert_eq!(first.device_secret, again.device_secret);
-        let file = fs::metadata(home.path("identity.json")).unwrap();
-        assert_eq!(file.permissions().mode() & 0o777, 0o600);
-        let folder = fs::metadata(home.dir()).unwrap();
-        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = fs::metadata(home.path("identity.json")).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+            let folder = fs::metadata(home.dir()).unwrap();
+            assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn identity_in_a_shared_file_is_refused() {
         use std::os::unix::fs::PermissionsExt;

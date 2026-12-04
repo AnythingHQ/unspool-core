@@ -7,7 +7,7 @@ Unspool Core is the Rust control service for browser-to-browser file transfers. 
 | Crate | Responsibility |
 | --- | --- |
 | `crates/proto` | `unspool-proto`: the wire protocol with no I/O. Signed message formats, P-256 device signatures, NIP-98 proofs, pairing transcripts, signaling messages, and SDP rules. |
-| `crates/agent` | `unspool-agent`: the Mac receiver. A menu-bar app that holds a signaling connection, collects the mailbox, verifies and decrypts files, and writes them to `~/Downloads/Unspool`. |
+| `crates/agent` | `unspool-agent`: the desktop receiver for macOS and Windows (headless on Linux). A menu-bar or tray app that holds a signaling connection, collects the mailbox, verifies and decrypts files, and writes them to `Downloads/Unspool`. |
 | `crates/client` | `unspool-client`: the phone-side engine. Pairs with a device, seals files, links, and clipboard text, and uploads them in resumable chunks or sends them straight to a Mac on the same network. Receives too. Exposed to Swift and Kotlin through UniFFI, and builds the `unspool` command with `--features cli`. |
 | `crates/control` | `unspool-control`: the HTTP and WebSocket service, PostgreSQL storage, and migrations. |
 | `crates/wasm` | `unspool-wasm`: `wasm-bindgen` exports of `unspool-proto` for the browser app. |
@@ -97,6 +97,21 @@ Transfers expire after 72 hours whether or not they completed, and the sweeper a
 
 Chunks are stored on the local filesystem, so a single instance owns the mailbox. Add disk monitoring: the quotas bound each receiver, not the whole volume.
 
+## Supported combinations
+
+| Send from | To a Mac | To a Windows PC | To a Linux machine |
+| --- | --- | --- | --- |
+| iPhone | yes | yes | yes, headless |
+| Android | yes | yes | yes, headless |
+| Another computer (`unspool`) | yes | yes | yes, headless |
+| A Mac or Windows PC (`unspool-agent send`) | to a phone or another computer running `unspool` | same | same |
+
+Nothing in the protocol cares about the platform: a pairing is two device keys and two agreement keys, and the sealed envelope is the same everywhere. A phone can be paired with several computers at once. Each invite carries the computer's name, such as `Work-PC (Windows)`, the phone remembers it, and the share sheet asks where to send when there is more than one choice (`unspool send --pair work`, `unspool use work` on the command line). Pair once per computer with `unspool-agent pair` on that computer.
+
+What the Windows agent does differently: the tray icon replaces the menu-bar icon, notifications are toasts, links open through the default browser, clipboard text goes through PowerShell, downloads get the Mark of the Web (`Zone.Identifier`) in place of the macOS quarantine flag, and `unspool-agent install` adds a `Run` registry entry that starts it when you sign in. State lives in `%APPDATA%\Unspool` and logs in `agent.log` there. The first time it listens, Windows Firewall asks whether to allow it on private networks; declining only turns off the nearby path and sends fall back to the service. The agent is not yet a signed installer: build it with `cargo build --release -p unspool-agent`.
+
+The Windows code is compiled and linted by CI on a Windows runner and type-checked locally, but it has not been run on a Windows machine by the author yet. Treat the tray menu, toasts, clipboard, and startup entry as untested until you have tried them.
+
 ## Phone apps
 
 `crates/client` holds everything a phone does, so the native apps stay thin. It is blocking by design: call it from a background thread.
@@ -145,9 +160,9 @@ unspool status
 
 `--no-lan` skips discovery and `--pair` picks a pairing. State lives in `~/.config/unspool` (`UNSPOOL_HOME` overrides it). `identity.json` is private to its owner and the command refuses to run if it is not. The one-hour session is kept in `session.json` so quick successive commands do not trip the login rate limit.
 
-## Mac agent
+## Desktop agent
 
-`unspool-agent` is the receiving end on a Mac. It keeps a signaling connection open, collects anything waiting in the mailbox on start, on reconnect, and on every `transfer` message, and writes the file to `~/Downloads/Unspool`.
+`unspool-agent` is the receiving end on a Mac or Windows PC. It keeps a signaling connection open, collects anything waiting in the mailbox on start, on reconnect, and on every `transfer` message, and writes the file to `~/Downloads/Unspool`.
 
 ```
 cargo build --release -p unspool-agent

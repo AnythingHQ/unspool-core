@@ -1,7 +1,6 @@
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -15,7 +14,7 @@ use unspool_proto::pairing::Invite;
 #[derive(Parser)]
 #[command(version, about = "Send files, links, and text to your paired devices")]
 struct Cli {
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = "id or name of the computer to send to")]
     pair: Option<String>,
     #[arg(long, global = true)]
     no_lan: bool,
@@ -29,6 +28,9 @@ enum Command {
         invite: String,
     },
     Status,
+    Use {
+        computer: String,
+    },
     Send {
         files: Vec<PathBuf>,
     },
@@ -56,36 +58,85 @@ struct Identity {
 struct State {
     origin: Option<String>,
     pair: Option<String>,
+    #[serde(default)]
+    names: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(unix)]
+fn private_file(options: &mut fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600);
+}
+
+#[cfg(not(unix))]
+fn private_file(_: &mut fs::OpenOptions) {}
+
+#[cfg(unix)]
+fn shared(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "{} is readable by others; run chmod 600",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn shared(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn profile() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
 }
 
 fn home() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("UNSPOOL_HOME") {
         return Ok(dir.into());
     }
+    if cfg!(windows) {
+        let base = std::env::var_os("APPDATA").ok_or("APPDATA is not set")?;
+        return Ok(PathBuf::from(base).join("Unspool"));
+    }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| profile().map(|home| home.join(".config")))
         .ok_or("HOME is not set")?;
     Ok(base.join("unspool"))
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or("no parent directory")?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| e.to_string())?;
+    private_dir(dir).map_err(|e| e.to_string())?;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    private_file(&mut options);
+    let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
     file.write_all(bytes).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     fs::rename(tmp, path).map_err(|e| e.to_string())
@@ -97,16 +148,7 @@ fn secrets(home: &Path) -> Result<Secrets, String> {
         |value: &str| hex::decode(value).map_err(|_| "identity.json is corrupt".to_owned());
     match fs::read(&path) {
         Ok(bytes) => {
-            let mode = fs::metadata(&path)
-                .map_err(|e| e.to_string())?
-                .permissions()
-                .mode();
-            if mode & 0o077 != 0 {
-                return Err(format!(
-                    "{} is readable by others; run chmod 600",
-                    path.display()
-                ));
-            }
+            shared(&path)?;
             let id: Identity =
                 serde_json::from_slice(&bytes).map_err(|_| "identity.json is corrupt")?;
             Ok(Secrets {
@@ -156,14 +198,48 @@ fn client(home: &Path, state: &State, lan: bool) -> Result<Arc<Client>, String> 
 
 fn target(client: &Client, state: &State, flag: Option<&str>) -> Result<String, String> {
     let pairings = client.pairings().map_err(|e| e.to_string())?;
-    let wanted = flag.or(state.pair.as_deref());
-    match (wanted, pairings.as_slice()) {
-        (Some(id), _) if pairings.iter().any(|p| p.id == id) => Ok(id.to_owned()),
-        (Some(_), _) => Err("no verified pairing has that id".into()),
-        (None, [only]) => Ok(only.id.clone()),
-        (None, []) => Err("not paired; run `unspool pair <invite>`".into()),
-        (None, _) => Err("several pairings exist; choose one with --pair".into()),
+    let name = |id: &str| {
+        state
+            .names
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    if let Some(wanted) = flag {
+        let lower = wanted.to_lowercase();
+        let hits: Vec<_> = pairings
+            .iter()
+            .filter(|p| p.id == wanted || (!lower.is_empty() && name(&p.id).contains(&lower)))
+            .collect();
+        return match hits.as_slice() {
+            [one] => Ok(one.id.clone()),
+            [] => Err(format!("no paired computer matches \"{wanted}\"")),
+            _ => Err(format!(
+                "\"{wanted}\" matches several computers; be more specific"
+            )),
+        };
     }
+    match pairings.as_slice() {
+        [] => Err("not paired; run `unspool pair <invite>`".into()),
+        [only] => Ok(only.id.clone()),
+        many => state
+            .pair
+            .as_deref()
+            .filter(|id| many.iter().any(|p| p.id == *id))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                "several computers are paired; choose with --pair or `unspool use`".into()
+            }),
+    }
+}
+
+fn label(state: &State, id: &str) -> String {
+    state
+        .names
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| id[..12].to_owned())
 }
 
 fn route(client: &Client, id: &str) -> &'static str {
@@ -174,8 +250,8 @@ fn route(client: &Client, id: &str) -> &'static str {
 }
 
 fn downloads() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Downloads/Unspool"))
+    profile()
+        .map(|home| home.join("Downloads").join("Unspool"))
         .ok_or_else(|| "HOME is not set".into())
 }
 
@@ -190,16 +266,35 @@ fn run(cli: Cli) -> Result<(), String> {
             let client = client(&home, &current, lan)?;
             let pairing = client.pair(invite).map_err(|e| e.to_string())?;
             current.pair = Some(pairing.id.clone());
+            if let Some(name) = &pairing.name {
+                current.names.insert(pairing.id.clone(), name.clone());
+            }
             save(&home, &current)?;
-            println!("paired {} with device {}", pairing.id, &pairing.peer[..12]);
+            println!("paired with {}", label(&current, &pairing.id));
         }
         Command::Status => {
             let client = client(&home, &current, lan)?;
             println!("server {}", current.origin.as_deref().unwrap_or_default());
             println!("device {}", client.device_id());
             for pairing in client.pairings().map_err(|e| e.to_string())? {
-                println!("pair   {} with {}", pairing.id, &pairing.peer[..12]);
+                let default = if current.pair.as_deref() == Some(pairing.id.as_str()) {
+                    " (default)"
+                } else {
+                    ""
+                };
+                println!(
+                    "pair   {}  {}{default}",
+                    pairing.id,
+                    label(&current, &pairing.id)
+                );
             }
+        }
+        Command::Use { computer } => {
+            let client = client(&home, &current, lan)?;
+            let id = target(&client, &current, Some(&computer))?;
+            current.pair = Some(id.clone());
+            save(&home, &current)?;
+            println!("default destination is now {}", label(&current, &id));
         }
         Command::Send { files } => {
             let client = client(&home, &current, lan)?;

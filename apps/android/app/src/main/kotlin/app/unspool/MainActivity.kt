@@ -12,7 +12,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        message = TextView(this).apply { text = "Scan the code shown by the Mac app with the camera." }
+        message = TextView(this).apply { text = "Scan the code shown by Unspool on your Mac or Windows PC with the camera." }
         val field = EditText(this).apply { hint = "unspool://pair#…" }
         val button = Button(this).apply {
             text = "Pair"
@@ -35,7 +35,7 @@ class MainActivity : Activity() {
         Thread {
             val result = try {
                 Store.pairWith(this, invite)
-                "Paired. Share a file to Unspool from any app."
+                "Paired. Share a file to Unspool from any app. Pair again to add another computer."
             } catch (error: Exception) {
                 "Pairing failed: ${error.message}"
             }

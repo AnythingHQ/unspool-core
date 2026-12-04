@@ -42,12 +42,29 @@ object Store {
     fun client(context: Context): Client =
         Client(origin(context) ?: error("not paired"), secrets(context)).also { it.setLan(false) }
 
+    fun names(context: Context): Map<String, String> {
+        val text = prefs(context).getString("names", null) ?: return emptyMap()
+        val json = org.json.JSONObject(text)
+        return json.keys().asSequence().associateWith { json.getString(it) }
+    }
+
+    fun destinations(context: Context): List<Pair<String, String>> {
+        val names = names(context)
+        return client(context).pairings().map { it.id to (names[it.id] ?: "Computer") }
+    }
+
+    fun choose(context: Context, id: String) {
+        prefs(context).edit().putString("pair", id).apply()
+    }
+
     fun pairWith(context: Context, invite: String) {
         val payload = invite.trim().substringAfter('#')
         val json = String(android.util.Base64.decode(payload, android.util.Base64.URL_SAFE))
         val origin = org.json.JSONObject(json).getString("origin")
         prefs(context).edit().putString("origin", origin).apply()
         val pairing = client(context).pair(invite.trim())
-        prefs(context).edit().putString("pair", pairing.id).apply()
+        val names = org.json.JSONObject(names(context))
+        pairing.name?.let { names.put(pairing.id, it) }
+        prefs(context).edit().putString("pair", pairing.id).putString("names", names.toString()).apply()
     }
 }

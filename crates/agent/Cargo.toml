@@ -28,9 +28,12 @@ mdns-sd = "0.22.1"
 axum = "0.8.9"
 unspool-client = { version = "0.1.0", path = "../client" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tao = "0.37.3"
 tray-icon = "0.24.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Console"] }

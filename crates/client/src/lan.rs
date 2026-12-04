@@ -110,11 +110,13 @@ pub fn push(
         &device::receipt_message(&sealed.id, receipt.accepted),
         &receipt.receipt,
     ) {
-        return Err(Error::invalid("the receipt is not signed by the Mac"));
+        return Err(Error::invalid(
+            "the receipt is not signed by the other device",
+        ));
     }
     if receipt.accepted {
         Ok(true)
     } else {
-        Err(Error::invalid("the Mac rejected the file"))
+        Err(Error::invalid("the other device rejected the file"))
     }
 }

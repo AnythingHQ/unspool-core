@@ -18,11 +18,30 @@ import java.util.UUID
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val pair = Store.pair(this)
-        if (pair == null) {
-            Toast.makeText(this, "Open Unspool and pair with your Mac first.", Toast.LENGTH_LONG).show()
+        if (Store.pair(this) == null) {
+            Toast.makeText(this, "Open Unspool and pair with a computer first.", Toast.LENGTH_LONG).show()
             return finish()
         }
+        Thread {
+            val options = try { Store.destinations(this) } catch (error: Exception) { emptyList() }
+            runOnUiThread {
+                if (options.size > 1) {
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("Send to")
+                        .setItems(options.map { it.second }.toTypedArray()) { _, which ->
+                            Store.choose(this, options[which].first)
+                            begin(options[which].first)
+                        }
+                        .setOnCancelListener { finish() }
+                        .show()
+                } else {
+                    begin(options.firstOrNull()?.first ?: Store.pair(this)!!)
+                }
+            }
+        }.start()
+    }
+
+    private fun begin(pair: String) {
         val uris = when (intent.action) {
             Intent.ACTION_SEND -> listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
             Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
@@ -35,14 +54,14 @@ class ShareActivity : Activity() {
                 .setInputData(workDataOf("link" to text, "pair" to pair))
                 .build()
             WorkManager.getInstance(this).enqueue(request)
-            Toast.makeText(this, "Sending link to your Mac…", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Sending link…", Toast.LENGTH_SHORT).show()
             return finish()
         }
         Thread {
             val staged = uris.mapNotNull { stage(it) }
             runOnUiThread {
                 staged.forEach { (file, name, mime) -> enqueue(pair, file, name, mime) }
-                val text = if (staged.isEmpty()) "Nothing to send." else "Sending to your Mac…"
+                val text = if (staged.isEmpty()) "Nothing to send." else "Sending…"
                 Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
                 finish()
             }

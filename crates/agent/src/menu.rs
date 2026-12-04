@@ -1,10 +1,11 @@
-use std::{collections::HashMap, path::PathBuf, process::Command, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::Result;
+#[cfg(target_os = "macos")]
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tao::{
     event::{Event, StartCause},
     event_loop::{ControlFlow, EventLoopBuilder},
-    platform::macos::{ActivationPolicy, EventLoopExtMacOS},
 };
 use tokio::sync::watch;
 use tray_icon::{
@@ -12,7 +13,10 @@ use tray_icon::{
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
-use crate::watch::{Agent, Status};
+use crate::{
+    system,
+    watch::{Agent, Status},
+};
 
 enum Ui {
     Refresh,
@@ -23,6 +27,7 @@ fn icon() -> Result<Icon> {
     const SIZE: u32 = 36;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
     let center = SIZE as f32 / 2.0;
+    let ink = if cfg!(windows) { 255 } else { 0 };
     for y in 0..SIZE {
         for x in 0..SIZE {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -31,7 +36,7 @@ fn icon() -> Result<Icon> {
             let tray = (27.0..31.0).contains(&fy) && (8.0..28.0).contains(&fx);
             if shaft || head || tray {
                 let i = ((y * SIZE + x) * 4) as usize;
-                rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+                rgba[i..i + 4].copy_from_slice(&[ink, ink, ink, 255]);
             }
         }
     }
@@ -82,7 +87,9 @@ pub fn run(
     send_clipboard: Arc<dyn Fn() + Send + Sync>,
     runtime: tokio::runtime::Runtime,
 ) -> Result<()> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
+    #[cfg(target_os = "macos")]
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = event_loop.create_proxy();
 
@@ -109,12 +116,12 @@ pub fn run(
         match event {
             Event::NewEvents(StartCause::Init) => {
                 tray = icon().ok().and_then(|icon| {
-                    TrayIconBuilder::new()
+                    let builder = TrayIconBuilder::new()
                         .with_icon(icon)
-                        .with_icon_as_template(true)
-                        .with_tooltip("Unspool")
-                        .build()
-                        .ok()
+                        .with_tooltip("Unspool");
+                    #[cfg(target_os = "macos")]
+                    let builder = builder.with_icon_as_template(true);
+                    builder.build().ok()
                 });
                 let _ = proxy.send_event(Ui::Refresh);
             }
@@ -122,15 +129,16 @@ pub fn run(
                 let snapshot = status.borrow().clone();
                 if let (Some(tray), Ok((menu, map))) = (&tray, build(&snapshot, *paused.borrow())) {
                     tray.set_menu(Some(Box::new(menu)));
+                    #[cfg(target_os = "macos")]
                     tray.set_title(snapshot.receiving.then_some("↓"));
+                    tray.set_tooltip(Some(format!("Unspool: {}", snapshot.line())))
+                        .ok();
                     files = map;
                 }
             }
             Event::UserEvent(Ui::Click(id)) => match id.as_str() {
                 "quit" => *flow = ControlFlow::Exit,
-                "open" => {
-                    let _ = Command::new("/usr/bin/open").arg(&dest).status();
-                }
+                "open" => system::open_folder(&dest),
                 "clip" => {
                     let send = send_clipboard.clone();
                     std::thread::spawn(move || send());
@@ -142,7 +150,7 @@ pub fn run(
                 }
                 other => {
                     if let Some(path) = files.get(other) {
-                        let _ = Command::new("/usr/bin/open").arg("-R").arg(path).status();
+                        system::reveal(path);
                     }
                 }
             },

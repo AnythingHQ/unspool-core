@@ -507,8 +507,10 @@ fn pairing_signs_only_a_transcript_that_binds_this_phone() {
         id: PAIR.into(),
         capability: CAPABILITY.into(),
         mac: world.mock.mac.id.clone(),
+        name: Some("Test PC (Windows)".into()),
     };
     let pairing = world.client.pair(invite.uri()).unwrap();
+    assert_eq!(pairing.name.as_deref(), Some("Test PC (Windows)"));
     assert_eq!(pairing.id, PAIR);
     assert_eq!(pairing.peer, world.mock.mac.id);
     let inner = world.mock.inner.lock().unwrap();
@@ -542,6 +544,7 @@ fn a_hostile_transcript_is_never_signed() {
         id: PAIR.into(),
         capability: CAPABILITY.into(),
         mac: world.mock.mac.id.clone(),
+        name: Some("Test PC (Windows)".into()),
     };
     assert!(matches!(
         world.client.pair(invite.uri()),
@@ -581,6 +584,7 @@ fn pairings_must_bind_this_phone_and_carry_both_signatures() {
         id: PAIR.into(),
         capability: "ab".repeat(32),
         mac: world.mock.mac.id.clone(),
+        name: Some("Test PC (Windows)".into()),
     };
     assert!(!acceptable(&good, &invite, &world.phone));
 }

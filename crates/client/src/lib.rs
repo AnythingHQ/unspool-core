@@ -3,6 +3,7 @@ mod http;
 mod identity;
 mod lan;
 mod pairing;
+mod private;
 mod receive;
 mod send;
 pub mod session;
@@ -55,6 +56,7 @@ pub struct Secrets {
 pub struct Pairing {
     pub id: String,
     pub peer: String,
+    pub name: Option<String>,
 }
 
 #[derive(Clone, uniffi::Record)]

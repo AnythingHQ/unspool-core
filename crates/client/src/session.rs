@@ -1,7 +1,6 @@
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -41,21 +40,17 @@ pub fn save(path: &Path, origin: &str, device: &str, cookie: &str) {
         at: now(),
     };
     let Some(dir) = path.parent() else { return };
-    let _ = fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir);
+    let _ = crate::private::dir(dir);
     let Ok(bytes) = serde_json::to_vec(&saved) else {
         return;
     };
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    crate::private::file(&mut options);
+    let written = options
         .open(&tmp)
         .and_then(|mut file| file.write_all(&bytes));
     if written.is_ok() {
@@ -65,8 +60,6 @@ pub fn save(path: &Path, origin: &str, device: &str, cookie: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -75,10 +68,12 @@ mod tests {
         let path = dir.path().join("nested/session.json");
         assert_eq!(load(&path, "http://a", "d"), None);
         save(&path, "http://a", "d", "unspool_device=abc");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(
             load(&path, "http://a", "d").as_deref(),
             Some("unspool_device=abc")

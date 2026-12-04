@@ -144,7 +144,7 @@ impl Client {
             .verified()?
             .into_iter()
             .find(|v| v.id == pair)
-            .ok_or_else(|| Error::invalid("this device is not paired with that device"))?;
+            .ok_or_else(|| Error::invalid("this device is not paired with that computer"))?;
         let (size, sha256) = send::hash_file(path)?;
         let name = name
             .filter(|n| !n.trim().is_empty())
@@ -242,14 +242,13 @@ impl Client {
         name: String,
         mime: &str,
     ) -> Result<String, Error> {
-        use std::os::unix::fs::OpenOptionsExt;
         let mut raw = [0u8; 8];
         OsRng.fill_bytes(&mut raw);
         let path = std::env::temp_dir().join(format!("unspool-{}", hex::encode(raw)));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::private::file(&mut options);
+        options
             .open(&path)
             .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))?;
         let result = self.send(
@@ -343,6 +342,7 @@ impl Client {
                 return Ok(Pairing {
                     id: verified.id,
                     peer: verified.peer,
+                    name: invite.name.clone(),
                 });
             }
             if info.revoked {
@@ -356,7 +356,9 @@ impl Client {
                 None,
             )?;
         }
-        Err(Error::invalid("the Mac did not confirm the pairing"))
+        Err(Error::invalid(
+            "the other device did not confirm the pairing",
+        ))
     }
 
     pub fn pairings(&self) -> Result<Vec<Pairing>, Error> {
@@ -366,6 +368,7 @@ impl Client {
             .map(|v| Pairing {
                 id: v.id,
                 peer: v.peer,
+                name: None,
             })
             .collect())
     }

@@ -62,9 +62,13 @@ pub struct Invite {
     pub id: String,
     pub capability: String,
     pub mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl Invite {
+    pub const MAX_NAME: usize = 64;
+
     pub const VERSION: u8 = 1;
     const PREFIX: &str = "unspool://pair#";
 
@@ -84,7 +88,12 @@ impl Invite {
             && is_hex(&invite.capability, 32)
             && is_hex(&invite.mac, 32)
             && (invite.origin.starts_with("https://") || invite.origin.starts_with("http://"))
-            && !invite.origin.ends_with('/'))
+            && !invite.origin.ends_with('/')
+            && invite.name.as_ref().is_none_or(|name| {
+                !name.trim().is_empty()
+                    && name.chars().count() <= Self::MAX_NAME
+                    && !name.chars().any(char::is_control)
+            }))
         .then_some(invite)
     }
 }
@@ -147,8 +156,14 @@ mod tests {
             id: "ab".repeat(16),
             capability: "cd".repeat(32),
             mac: "ef".repeat(32),
+            name: Some("Ritu's PC (Windows)".into()),
         };
         assert_eq!(Invite::parse(&invite.uri()), Some(invite.clone()));
+        let unnamed = Invite {
+            name: None,
+            ..invite.clone()
+        };
+        assert_eq!(Invite::parse(&unnamed.uri()), Some(unnamed));
         assert_eq!(
             Invite::parse(&format!(" {}\n", invite.uri())),
             Some(invite.clone())
@@ -162,6 +177,9 @@ mod tests {
         assert!(bad(|i| i.id = "AB".repeat(16)));
         assert!(bad(|i| i.capability = "cd".into()));
         assert!(bad(|i| i.mac = String::new()));
+        assert!(bad(|i| i.name = Some(String::new())));
+        assert!(bad(|i| i.name = Some("a\nb".into())));
+        assert!(bad(|i| i.name = Some("x".repeat(65))));
         assert!(bad(|i| i.origin = "ftp://unspool.example".into()));
         assert!(bad(|i| i.origin = "https://unspool.example/".into()));
         assert_eq!(Invite::parse("unspool://pair#"), None);

@@ -23,6 +23,15 @@ public final class Session {
         set { defaults.set(newValue, forKey: "pair") }
     }
 
+    public var names: [String: String] {
+        get { defaults.dictionary(forKey: "names") as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: "names") }
+    }
+
+    public func destinations(store: SecretStore? = nil) throws -> [(id: String, name: String)] {
+        try client(store: store).pairings().map { ($0.id, names[$0.id] ?? "Computer") }
+    }
+
     public func store() -> SecretStore {
         KeychainStore(service: "app.unspool.secrets", group: keychainGroup)
     }
@@ -43,7 +52,9 @@ public final class Session {
         let invite = invite.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload = invite.split(separator: "#", maxSplits: 1).last.map(String.init) ?? ""
         origin = Session.origin(inInvite: payload)
-        pairId = try client(store: store).pair(invite: invite).id
+        let pairing = try client(store: store).pair(invite: invite)
+        pairId = pairing.id
+        if let name = pairing.name { names[pairing.id] = name }
     }
 
     static func origin(inInvite payload: String) -> String? {

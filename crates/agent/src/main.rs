@@ -1,7 +1,8 @@
 mod api;
+mod autostart;
 mod lan;
 mod launchd;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod menu;
 mod pair;
 mod receive;
@@ -164,26 +165,38 @@ fn target(client: &Client, pair: Option<&str>) -> Result<String> {
 }
 
 fn clipboard_text() -> Result<String> {
-    use std::io::Read;
-    let mut text = String::new();
-    if cfg!(target_os = "macos") {
-        let output = std::process::Command::new("/usr/bin/pbpaste").output()?;
-        text = String::from_utf8(output.stdout).context("the clipboard does not hold text")?;
-    } else {
-        std::io::stdin().read_to_string(&mut text)?;
-    }
-    Ok(text)
+    Ok(system::read_clipboard()?)
+}
+
+fn log_file() -> Option<std::fs::File> {
+    let path = Home::locate().ok()?.path("agent.log");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let oversized = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 5 << 20);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(!oversized)
+        .write(true)
+        .truncate(oversized)
+        .open(path)
+        .ok()
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "unspool_agent=info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
     let cli = Cli::parse();
+    let tray = matches!(cli.command, None | Some(Command::Run { headless: false }));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "unspool_agent=info".into());
+    match log_file().filter(|_| cfg!(windows) && tray) {
+        Some(file) => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init(),
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init(),
+    }
     match cli
         .command
         .as_ref()
@@ -193,8 +206,8 @@ fn main() -> Result<()> {
         Command::Pair => runtime()?.block_on(pair(&cli)),
         Command::Status => runtime()?.block_on(status(&cli)),
         Command::Unpair { id } => runtime()?.block_on(unpair(&cli, id)),
-        Command::Install => launchd::install(&setup(&cli, true)?.home),
-        Command::Uninstall => launchd::uninstall(),
+        Command::Install => autostart::install(&setup(&cli, true)?.home),
+        Command::Uninstall => autostart::uninstall(),
         Command::Rules => {
             let setup = setup(&cli, false)?;
             println!("{}", serde_json::to_string_pretty(&setup.rules)?);
@@ -250,7 +263,7 @@ fn run(cli: &Cli, headless: bool) -> Result<()> {
     let (agent, updates, pause) = agent(&setup)?;
     let runtime = runtime()?;
     tracing::info!(server = %setup.origin, dest = %setup.dest.display(), "starting");
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if !headless {
         let handle = runtime.handle().clone();
         let phone = phone_client(&setup)?;
@@ -263,11 +276,27 @@ fn run(cli: &Cli, headless: bool) -> Result<()> {
             };
             handle.spawn(async move { system::notify("Clipboard", &message).await });
         });
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
         return menu::run(agent, updates, pause, setup.dest, send_clipboard, runtime);
     }
-    let _ = (&updates, &pause, headless);
+    let _ = (&pause, headless);
     runtime.block_on(async {
+        let mut updates = updates;
+        let announce = async {
+            let mut last = String::new();
+            while updates.changed().await.is_ok() {
+                let line = updates.borrow().line();
+                if line != last {
+                    tracing::info!("{line}");
+                    last = line;
+                }
+            }
+        };
         tokio::select! {
+            () = announce => Ok(()),
             () = agent.run() => Ok(()),
             result = tokio::signal::ctrl_c() => result.context("cannot listen for ctrl-c"),
         }

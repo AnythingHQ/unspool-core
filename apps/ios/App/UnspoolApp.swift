@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct UnspoolApp: App {
-    @State private var message = "Scan the code shown by the Mac app with the Camera app."
+    @State private var message = "Scan the code shown by Unspool on your Mac or Windows PC with the Camera app."
     @State private var invite = ""
 
     var body: some Scene {
@@ -26,7 +26,7 @@ struct UnspoolApp: App {
         Task.detached {
             do {
                 try Session.shared.pair(invite: link)
-                await MainActor.run { message = "Paired. Share a file to Unspool from any app."; invite = "" }
+                await MainActor.run { message = "Paired. Share a file to Unspool from any app. Pair again to add another computer."; invite = "" }
             } catch {
                 await MainActor.run { message = "Pairing failed: \(error)" }
             }

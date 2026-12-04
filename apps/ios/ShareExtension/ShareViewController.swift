@@ -7,7 +7,7 @@ final class ShareViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        label.text = "Sending to your Mac…"
+        label.text = "Sending…"
         label.textAlignment = .center
         label.numberOfLines = 0
         let stack = UIStackView(arrangedSubviews: [label, bar])
@@ -37,10 +37,34 @@ final class ShareViewController: UIViewController {
         }
     }
 
+    private func choose(_ options: [(id: String, name: String)]) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                let sheet = UIAlertController(title: "Send to", message: nil, preferredStyle: .actionSheet)
+                for option in options {
+                    sheet.addAction(UIAlertAction(title: option.name, style: .default) { _ in
+                        continuation.resume(returning: option.id)
+                    })
+                }
+                sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                    continuation.resume(returning: nil)
+                })
+                sheet.popoverPresentationController?.sourceView = self.view
+                self.present(sheet, animated: true)
+            }
+        }
+    }
+
     private func send() async {
         let session = Session.shared
-        guard let pair = session.pairId else { return finish("Open Unspool and pair with your Mac first.", error: true) }
         do {
+            let options = (try? session.destinations()) ?? []
+            let chosen = options.count > 1 ? await choose(options) : (options.first?.id ?? session.pairId)
+            guard let pair = chosen else {
+                if options.isEmpty { return finish("Open Unspool and pair with a computer first.", error: true) }
+                return DispatchQueue.main.async { self.extensionContext!.cancelRequest(withError: ShareError.nothingToShare) }
+            }
+            session.pairId = pair
             let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
             let outbox = try session.outbox()
             let jobs = try await ShareJob.stage(providers, outbox: outbox, pair: pair)

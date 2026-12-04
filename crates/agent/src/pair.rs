@@ -67,6 +67,7 @@ pub fn invite(api: &Api, slot: &Slot) -> Invite {
         id: slot.id.clone(),
         capability: slot.capability.clone(),
         mac: slot.mac.clone(),
+        name: Some(crate::system::device_name()),
     }
 }
 
