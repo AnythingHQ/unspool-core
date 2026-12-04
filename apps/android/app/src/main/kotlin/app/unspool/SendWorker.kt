@@ -8,6 +8,17 @@ import uniffi.unspool_client.ClientException
 
 class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
+        inputData.getString("link")?.let { link ->
+            val pair = inputData.getString("pair") ?: return Result.failure()
+            return try {
+                Store.client(applicationContext).sendLink(pair, link)
+                Result.success()
+            } catch (error: ClientException.Network) {
+                Result.retry()
+            } catch (error: Exception) {
+                Result.failure()
+            }
+        }
         val path = inputData.getString("path") ?: return Result.failure()
         val pair = inputData.getString("pair") ?: return Result.failure()
         val folder = File(path).parentFile

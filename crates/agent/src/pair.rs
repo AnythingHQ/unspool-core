@@ -12,7 +12,7 @@ use crate::{
     store::Identity,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Peer {
     pub pair: String,
     pub phone: String,

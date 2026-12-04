@@ -57,7 +57,7 @@ fn plain_len(size: u64, chunks: u32, index: u32) -> usize {
     }
 }
 
-fn retryable(error: &Error) -> bool {
+pub fn retryable(error: &Error) -> bool {
     matches!(
         error,
         Error::Network { .. }
@@ -67,7 +67,7 @@ fn retryable(error: &Error) -> bool {
     )
 }
 
-fn put(http: &Http, id: &str, index: u32, sealed: &[u8]) -> Result<(), Error> {
+pub fn put(http: &Http, id: &str, index: u32, sealed: &[u8]) -> Result<(), Error> {
     let mut delay = Duration::from_millis(500);
     for attempt in 0..4 {
         match http.call(
@@ -88,7 +88,6 @@ fn put(http: &Http, id: &str, index: u32, sealed: &[u8]) -> Result<(), Error> {
 }
 
 pub struct Upload<'a> {
-    pub http: &'a Http,
     pub id: &'a str,
     pub key: &'a [u8; 32],
     pub path: &'a str,
@@ -99,7 +98,7 @@ pub struct Upload<'a> {
 }
 
 impl Upload<'_> {
-    pub fn run(&self) -> Result<(), Error> {
+    pub fn run(&self, mut send: impl FnMut(u32, &[u8]) -> Result<(), Error>) -> Result<(), Error> {
         let mut file = File::open(self.path)?;
         if file.metadata()?.len() != self.size {
             return Err(Error::invalid("the file changed while it was being sent"));
@@ -113,7 +112,7 @@ impl Upload<'_> {
                 file.read_exact(&mut plain)?;
                 let sealed = seal::seal_chunk(self.key, self.id, index, self.chunks, &plain)
                     .ok_or_else(|| Error::invalid("cannot seal a chunk"))?;
-                put(self.http, self.id, index, &sealed)?;
+                send(index, &sealed)?;
             }
             sent += length as u64;
             if let Some(progress) = self.progress

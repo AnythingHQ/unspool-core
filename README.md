@@ -8,7 +8,7 @@ Unspool Core is the Rust control service for browser-to-browser file transfers. 
 | --- | --- |
 | `crates/proto` | `unspool-proto`: the wire protocol with no I/O. Signed message formats, P-256 device signatures, NIP-98 proofs, pairing transcripts, signaling messages, and SDP rules. |
 | `crates/agent` | `unspool-agent`: the Mac receiver. A menu-bar app that holds a signaling connection, collects the mailbox, verifies and decrypts files, and writes them to `~/Downloads/Unspool`. |
-| `crates/client` | `unspool-client`: the phone-side engine. Pairs with a Mac, seals files, and uploads them in resumable chunks. Exposed to Swift and Kotlin through UniFFI. |
+| `crates/client` | `unspool-client`: the phone-side engine. Pairs with a device, seals files, links, and clipboard text, and uploads them in resumable chunks or sends them straight to a Mac on the same network. Receives too. Exposed to Swift and Kotlin through UniFFI, and builds the `unspool` command with `--features cli`. |
 | `crates/control` | `unspool-control`: the HTTP and WebSocket service, PostgreSQL storage, and migrations. |
 | `crates/wasm` | `unspool-wasm`: `wasm-bindgen` exports of `unspool-proto` for the browser app. |
 
@@ -107,7 +107,9 @@ client.pair(invite)              claim the Mac's slot, verify the transcript, si
 client.prepare(pair, path, ...)  seal and create the transfer; returns its id
 client.resume(id, path, progress) upload the missing chunks; safe to repeat and to call after a crash
 client.send(...)                 prepare then resume
-client.status(id), outbox(), cancel(id), pairings()
+client.sendLink(pair, url), sendClipboard(pair, text)
+client.inbox(), receive(id, directory), reject(id)
+client.status(id), outbox(), cancel(id), pairings(), setLan(enabled), rememberSession(path)
 ```
 
 The phone signs a pairing only if the transcript names its own device key, agreement key, and account key, the invite's capability, and a Mac key that hashes to the Mac's id. Sending uses only pairings whose two signatures verify, and the file is sealed to the agreement key in that signed transcript.
@@ -116,12 +118,32 @@ Resume needs no stored key. The file key and the envelope's other random values 
 
 Files are streamed one 1 MiB chunk at a time, so memory stays flat inside an iOS extension. Chunk uploads retry with backoff on network errors, 429, and 5xx. A progress callback returning `false` stops the upload and leaves the transfer resumable.
 
+Links and clipboard text are ordinary transfers whose manifest MIME type is `text/uri-list` or `text/x-unspool-clipboard`, so the service and wire format are unchanged and the receiver decides what each kind does. `receive` hands links and clipboard text back as text instead of saving a file, and rejects anything that is not a plain `http` or `https` link.
+
+`send` first looks for the paired Mac over mDNS for about a second and a half and, if it answers, pushes the same sealed envelope and chunks straight to it, so it works with the service down and does not touch the service at all. The Mac answers with a receipt signed by its device key, which the sender checks, so another device on the network cannot claim delivery. If the Mac is not found, declines the transfer, or anything fails, `send` uses the service instead. On iOS this needs the Local Network permission and the `_unspool._tcp` Bonjour entry that `apps/ios/project.yml` declares. The Android client has it switched off until a multicast lock is added.
+
 Generate the bindings with `scripts/bindings.sh` (Swift and Kotlin land in `target/bindings`). Native shells:
 
 - `apps/ios`: a SwiftUI app that pairs through an `unspool://pair#…` link (the QR code opens it from the Camera app) and a Share Extension. The extension copies each file into the shared App Group outbox, then sends it. A transfer it cannot finish stays in the outbox and the app finishes it when opened. Run `scripts/xcframework.sh` on a Mac with Xcode to build the static library and project.
 - `apps/android`: a share target for `SEND` and `SEND_MULTIPLE`, with a WorkManager worker that retries on network failure and continues the same transfer. Run `scripts/android.sh` with `cargo-ndk` and the NDK, then build with Gradle.
 
 The Swift code that does not depend on UIKit (`Store`, `Outbox`, `Session`) is exercised on macOS against a live service and the Mac agent. The UIKit share controller, the iOS project, and all Android code have not been built or run in this repository's checks.
+
+## Command line
+
+`cargo build --release -p unspool-client --features cli` builds `unspool`, a sender and receiver for any machine that is not the Mac running the agent.
+
+```
+unspool pair 'unspool://pair#…'   pair with the agent; the invite is printed by `unspool-agent pair`
+unspool send a.pdf b.png          files go nearby when the Mac is on the LAN, otherwise through the service
+unspool link https://example.com
+unspool clip "text"               or pipe text in with `unspool clip -`
+unspool inbox                     what the Mac sent
+unspool receive [--dir D]         save files, print links and clipboard text
+unspool status
+```
+
+`--no-lan` skips discovery and `--pair` picks a pairing. State lives in `~/.config/unspool` (`UNSPOOL_HOME` overrides it). `identity.json` is private to its owner and the command refuses to run if it is not. The one-hour session is kept in `session.json` so quick successive commands do not trip the login rate limit.
 
 ## Mac agent
 
@@ -134,6 +156,8 @@ unspool-agent install                                     # launch at login and 
 unspool-agent status                                      # lists pairings and whether each verifies
 unspool-agent unpair <pair-id>
 unspool-agent run [--headless]                            # what launchd runs
+unspool-agent rules | pending | accept <id> | reject <id>  # see Rules, approvals, and sending
+unspool-agent send <files> | link <url> | clip [text]      # Mac to phone
 ```
 
 The menu-bar icon shows the state, the last five files (click to reveal in Finder), an Open Folder shortcut, and a Pause toggle. A notification appears for each file. `--headless` runs without the icon and works on Linux.
@@ -147,6 +171,25 @@ File names are reduced to a single safe component: directories, control characte
 State lives in `~/Library/Application Support/Unspool` (override with `UNSPOOL_AGENT_DIR`). `identity.json` holds the device and agreement secrets in a file readable only by its owner, and the agent refuses to start if it is not. Other overrides are `UNSPOOL_SERVER` and `UNSPOOL_DEST`.
 
 The agent cannot wake a sleeping Mac. After the Mac wakes or regains a network it detects the dead connection at the next heartbeat (within about a minute), reconnects, and collects. macOS Power Nap may run it earlier on AC power. Waking a Mac with a closed lid on battery needs Apple Push Notifications, which require a signed app bundle with the push entitlement and an Apple Developer account. That is not part of this crate.
+
+### Rules, approvals, and sending from the Mac
+
+What the agent does with each kind of content is set by `rules` in `config.json` (`unspool-agent rules` prints the effective values). Every key is optional and unknown keys are an error. Restart the agent after editing.
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `max_bytes` | largest accepted transfer | 1 GiB |
+| `files` | `accept`, `hold`, `reject` | `accept` |
+| `hold_extensions` | extensions that always wait for approval | `app command tool terminal workflow scpt pkg jar` |
+| `links` | `save` a `.webloc` bookmark, `open` in the browser, `hold`, `reject` | `save` |
+| `clipboard` | `copy` to the clipboard, `hold`, `reject` | `hold` |
+| `lan` | accept transfers sent directly over the local network | `true` |
+
+A rejected transfer sends the sender a signed rejection and stores nothing. A held one stays in the mailbox (up to its 72-hour expiry) and is announced once with a notification. `unspool-agent pending` lists what is waiting and why, and `accept <id>` or `reject <id>` resolves it. Approving overrides a hold, never a rejection or the size limit. Links and clipboard text must be a plain web link or UTF-8 text within 2 KiB and 64 KiB, or they are rejected.
+
+Direct transfers use `/lan/v1` on an ephemeral port that the agent advertises as `_unspool._tcp` with its device id. Only a pairing the agent last verified is accepted, so a phone that was revoked while the Mac was offline is still trusted until the Mac next reaches the service. The envelope's signature, route, and freshness are checked, chunks must arrive in order and authenticate, a finished id is refused a second time, at most four sessions are open at once, and idle ones expire after a minute. Anything that would need approval or break a limit is declined so the sender falls back to the service. The traffic is ciphertext, so the local network sees sizes and timing but not content.
+
+The Mac can send too: `unspool-agent send <files>`, `link <url>`, and `clip [text]` (with no text it sends the clipboard), plus a "Send Clipboard to Phone" item in the menu. Add `--pair` when several phones are paired. Clipboard sync is always an explicit action; nothing watches the clipboard.
 
 ## TURN fallback
 

@@ -28,6 +28,16 @@ class ShareActivity : Activity() {
             Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
             else -> emptyList()
         }
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        if (uris.isEmpty() && text != null && (text.startsWith("https://") || text.startsWith("http://"))) {
+            val request = OneTimeWorkRequestBuilder<SendWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInputData(workDataOf("link" to text, "pair" to pair))
+                .build()
+            WorkManager.getInstance(this).enqueue(request)
+            Toast.makeText(this, "Sending link to your Mac…", Toast.LENGTH_SHORT).show()
+            return finish()
+        }
         Thread {
             val staged = uris.mapNotNull { stage(it) }
             runOnUiThread {

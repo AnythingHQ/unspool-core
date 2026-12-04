@@ -6,6 +6,17 @@ public enum ShareError: Error {
 }
 
 public enum ShareJob {
+    public static func links(_ providers: [NSItemProvider]) async -> [String] {
+        var found: [String] = []
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            let item = try? await provider.loadItem(forTypeIdentifier: UTType.url.identifier)
+            if let url = item as? URL, !url.isFileURL, ["http", "https"].contains(url.scheme?.lowercased()) {
+                found.append(url.absoluteString)
+            }
+        }
+        return found
+    }
+
     public static func stage(_ providers: [NSItemProvider], outbox: Outbox, pair: String) async throws -> [Job] {
         var jobs: [Job] = []
         for provider in providers {
@@ -31,7 +42,6 @@ public enum ShareJob {
                 }
             })
         }
-        if jobs.isEmpty { throw ShareError.nothingToShare }
         return jobs
     }
 }

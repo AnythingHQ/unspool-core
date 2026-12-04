@@ -251,6 +251,53 @@ impl Envelope {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Signature,
+    Envelope,
+    Route,
+    Key,
+}
+
+impl Refusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Signature => "the sender's signature is invalid",
+            Self::Envelope => "the envelope is malformed",
+            Self::Route => "the envelope does not belong to this pairing",
+            Self::Key => "the envelope cannot be opened with this device's key",
+        }
+    }
+}
+
+pub struct Accepted {
+    pub envelope: Envelope,
+    pub file_key: [u8; 32],
+    pub manifest: Manifest,
+}
+
+pub fn accept(
+    payload: &str,
+    signature: &str,
+    sender_key: &str,
+    route: Route<'_>,
+    secret: &[u8],
+) -> Result<Accepted, Refusal> {
+    if !crate::device::verify(sender_key, &crate::device::seal_message(payload), signature) {
+        return Err(Refusal::Signature);
+    }
+    let envelope = Envelope::decode(payload).ok_or(Refusal::Envelope)?;
+    if !envelope.matches(route, envelope.created) {
+        return Err(Refusal::Route);
+    }
+    let (file_key, manifest) = envelope.open(secret).ok_or(Refusal::Key)?;
+    Ok(Accepted {
+        envelope,
+        file_key,
+        manifest,
+    })
+}
+
 pub fn seal_chunk(
     file_key: &[u8],
     id: &str,
@@ -549,5 +596,64 @@ mod tests {
             output.extend(open_chunk(&key, ID, index as u32, sealed.chunks, &ct).unwrap());
         }
         assert_eq!(output, data);
+    }
+
+    #[test]
+    fn accept_checks_signature_route_and_key_in_that_order() {
+        use crate::device;
+        let sender = [9u8; 32];
+        let sender_key = device::public_key(&sender).unwrap();
+        let recipient_secret = [5u8; 32];
+        let recipient = agreement_public(&recipient_secret).unwrap();
+        let envelope = seal_envelope(
+            Header {
+                id: ID,
+                pair: "p",
+                from: "a",
+                to: "b",
+                created: NOW,
+            },
+            &manifest(10),
+            &recipient,
+            &random(),
+        )
+        .unwrap();
+        let payload = envelope.encode();
+        let signature = device::sign(&sender, &device::seal_message(&payload)).unwrap();
+        let route = Route {
+            pair: "p",
+            from: "a",
+            to: "b",
+        };
+        let ok = accept(&payload, &signature, &sender_key, route, &recipient_secret).unwrap();
+        assert_eq!(ok.manifest, manifest(10));
+        assert_eq!(ok.envelope, envelope);
+        let other_key = device::public_key(&[8u8; 32]).unwrap();
+        let wrong = |sig: &str, key: &str, r: Route<'_>, secret: &[u8]| {
+            accept(&payload, sig, key, r, secret).err()
+        };
+        assert_eq!(
+            wrong(&signature, &other_key, route, &recipient_secret),
+            Some(Refusal::Signature)
+        );
+        assert_eq!(
+            wrong(
+                &signature,
+                &sender_key,
+                Route { to: "c", ..route },
+                &recipient_secret
+            ),
+            Some(Refusal::Route)
+        );
+        assert_eq!(
+            wrong(&signature, &sender_key, route, &[6u8; 32]),
+            Some(Refusal::Key)
+        );
+        let junk = "{}";
+        let junk_sig = device::sign(&sender, &device::seal_message(junk)).unwrap();
+        assert_eq!(
+            accept(junk, &junk_sig, &sender_key, route, &recipient_secret).err(),
+            Some(Refusal::Envelope)
+        );
     }
 }

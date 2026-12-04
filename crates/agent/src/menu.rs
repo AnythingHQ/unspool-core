@@ -79,6 +79,7 @@ pub fn run(
     mut updates: watch::Receiver<Status>,
     paused: watch::Sender<bool>,
     dest: PathBuf,
+    send_clipboard: Arc<dyn Fn() + Send + Sync>,
     runtime: tokio::runtime::Runtime,
 ) -> Result<()> {
     let mut event_loop = EventLoopBuilder::<Ui>::with_user_event().build();
@@ -129,6 +130,10 @@ pub fn run(
                 "quit" => *flow = ControlFlow::Exit,
                 "open" => {
                     let _ = Command::new("/usr/bin/open").arg(&dest).status();
+                }
+                "clip" => {
+                    let send = send_clipboard.clone();
+                    std::thread::spawn(move || send());
                 }
                 "pause" => {
                     let now = !*paused.borrow();

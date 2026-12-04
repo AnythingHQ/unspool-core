@@ -69,6 +69,7 @@ pub struct Api {
     origin: String,
     me: Arc<Identity>,
     cookie: Mutex<Option<String>>,
+    store: Option<std::path::PathBuf>,
 }
 
 impl Api {
@@ -86,7 +87,13 @@ impl Api {
             origin: origin.to_owned(),
             me,
             cookie: Mutex::new(None),
+            store: None,
         })
+    }
+
+    pub fn with_session_file(mut self, path: std::path::PathBuf) -> Self {
+        self.store = Some(path);
+        self
     }
 
     pub fn origin(&self) -> &str {
@@ -144,13 +151,27 @@ impl Api {
         if let Some(cookie) = cookie.as_ref() {
             return Ok(cookie.clone());
         }
+        if let Some(saved) = self
+            .store
+            .as_deref()
+            .and_then(|path| unspool_client::session::load(path, &self.origin, &self.me.id))
+        {
+            *cookie = Some(saved.clone());
+            return Ok(saved);
+        }
         let fresh = self.login().await?;
+        if let Some(path) = self.store.as_deref() {
+            unspool_client::session::save(path, &self.origin, &self.me.id, &fresh);
+        }
         *cookie = Some(fresh.clone());
         Ok(fresh)
     }
 
     pub async fn forget_session(&self) {
         *self.cookie.lock().await = None;
+        if let Some(path) = self.store.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     async fn call(

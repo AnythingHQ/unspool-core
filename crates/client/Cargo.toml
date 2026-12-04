@@ -8,12 +8,19 @@ rust-version.workspace = true
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [[bin]]
+name = "unspool"
+path = "src/bin/unspool.rs"
+required-features = ["cli"]
+
+[[bin]]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [features]
 bindgen = ["uniffi/cli"]
+cli = ["dep:clap"]
+clap = ["dep:clap"]
 
 [dependencies]
 unspool-proto.workspace = true
@@ -26,6 +33,8 @@ thiserror = "2.0.21"
 hkdf = "0.12"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+mdns-sd = "0.22.1"
+clap = { version = "4.6.10", features = ["derive"], optional = true }
 
 [dev-dependencies]
 axum = "0.8.9"

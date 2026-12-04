@@ -40,7 +40,7 @@ object Store {
     fun pair(context: Context): String? = prefs(context).getString("pair", null)
 
     fun client(context: Context): Client =
-        Client(origin(context) ?: error("not paired"), secrets(context))
+        Client(origin(context) ?: error("not paired"), secrets(context)).also { it.setLan(false) }
 
     fun pairWith(context: Context, invite: String) {
         val payload = invite.trim().substringAfter('#')

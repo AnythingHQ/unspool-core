@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
+use unspool_proto::content;
 use unspool_proto::{
     device, digest, nostr,
     pairing::{Invite, Transcript},
@@ -38,6 +39,20 @@ struct Inner {
     state: Option<&'static str>,
     cancelled: bool,
     claim_auth: Option<String>,
+    incoming: Option<Value>,
+    incoming_chunks: Vec<Vec<u8>>,
+    receipts: Vec<(String, bool)>,
+    lan: Lan,
+    lan_payload: String,
+    lan_chunks: Vec<u32>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Lan {
+    #[default]
+    Accept,
+    Decline,
+    Forge,
 }
 
 struct Mock {
@@ -54,7 +69,7 @@ fn transcript(mock: &Mock, capability: &str) -> Transcript {
     Transcript {
         version: Transcript::VERSION,
         id: PAIR.into(),
-        root: mock.phone.root_public.clone(),
+        root: mock.phone.root_public.clone().unwrap(),
         mac: mock.mac.id.clone(),
         phone: mock.phone.id.clone(),
         mac_key: mock.mac.public_key.clone(),
@@ -99,7 +114,7 @@ async fn claim(State(mock): State<Shared>, headers: HeaderMap, body: Bytes) -> J
         .unwrap()
         .as_secs() as i64;
     let root = nostr::verify(header, &url, &body, now).unwrap();
-    assert_eq!(root, mock.phone.root_public);
+    assert_eq!(Some(root.clone()), mock.phone.root_public);
     mock.inner.lock().unwrap().claim_auth = Some(root);
     let mut pending = info(&mock, &transcript(&mock, &capability), false);
     pending["mac_signature"] = Value::Null;
@@ -124,6 +139,9 @@ async fn detail(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
     let inner = mock.inner.lock().unwrap();
+    if let Some(entry) = inner.incoming.as_ref().filter(|e| e["id"] == id.as_str()) {
+        return Ok(Json(entry.clone()));
+    }
     let envelope = Envelope::decode(&inner.payload).ok_or(StatusCode::NOT_FOUND)?;
     assert_eq!(id, envelope.id);
     Ok(Json(json!({
@@ -145,6 +163,71 @@ async fn put_chunk(
     inner.puts.push(index);
     inner.chunks.insert(index, body.to_vec());
     StatusCode::NO_CONTENT
+}
+
+async fn inbox(State(mock): State<Shared>) -> Json<Value> {
+    let inner = mock.inner.lock().unwrap();
+    Json(json!({"inbox": inner.incoming.iter().collect::<Vec<_>>(), "outbox": []}))
+}
+
+async fn get_chunk(
+    State(mock): State<Shared>,
+    Path((_, index)): Path<(String, usize)>,
+) -> Result<Vec<u8>, StatusCode> {
+    let inner = mock.inner.lock().unwrap();
+    inner
+        .incoming_chunks
+        .get(index)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn receipt(
+    State(mock): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    let accepted = body["accepted"].as_bool().unwrap();
+    let signature = body["signature"].as_str().unwrap();
+    assert!(device::verify(
+        &mock.phone.public_key,
+        &device::receipt_message(&id, accepted),
+        signature
+    ));
+    mock.inner.lock().unwrap().receipts.push((id, accepted));
+    StatusCode::NO_CONTENT
+}
+
+async fn lan_open(State(mock): State<Shared>, Json(body): Json<Value>) -> StatusCode {
+    let mut inner = mock.inner.lock().unwrap();
+    if inner.lan == Lan::Decline {
+        return StatusCode::CONFLICT;
+    }
+    inner.lan_payload = body["payload"].as_str().unwrap().into();
+    StatusCode::NO_CONTENT
+}
+
+async fn lan_chunk(
+    State(mock): State<Shared>,
+    Path((id, index)): Path<(String, u32)>,
+    _body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    let mut inner = mock.inner.lock().unwrap();
+    inner.lan_chunks.push(index);
+    let chunks = Envelope::decode(&inner.lan_payload).unwrap().chunks;
+    if index + 1 < chunks {
+        return (StatusCode::NO_CONTENT, Json(Value::Null));
+    }
+    let secret = if inner.lan == Lan::Forge {
+        [7u8; 32]
+    } else {
+        mock.mac.device
+    };
+    let signature = device::sign(&secret, &device::receipt_message(&id, true));
+    (
+        StatusCode::OK,
+        Json(json!({"accepted": true, "receipt": signature})),
+    )
 }
 
 async fn cancel(State(mock): State<Shared>) -> StatusCode {
@@ -191,7 +274,11 @@ fn world(configure: impl FnOnce(&mut Inner), hostile: bool) -> World {
         .route("/v1/pairs", get(pairs))
         .route("/v1/pairs/claim", post(claim))
         .route("/v1/pairs/{id}/approve", post(approve))
-        .route("/v1/transfers", post(create))
+        .route("/v1/transfers", get(inbox).post(create))
+        .route("/v1/transfers/{id}/chunks/{index}", get(get_chunk))
+        .route("/v1/transfers/{id}/receipt", post(receipt))
+        .route("/lan/v1/transfers", post(lan_open))
+        .route("/lan/v1/transfers/{id}/chunks/{index}", put(lan_chunk))
         .route("/v1/transfers/{id}", get(detail).delete(cancel))
         .route("/v1/transfers/{id}/chunks/{index}", put(put_chunk))
         .with_state(mock.clone());
@@ -203,8 +290,10 @@ fn world(configure: impl FnOnce(&mut Inner), hostile: bool) -> World {
                 axum::serve(listener, app).await.unwrap();
             });
     });
+    let client = Client::new(origin, phone_secrets.clone()).unwrap();
+    client.set_lan(false);
     World {
-        client: Client::new(origin, phone_secrets.clone()).unwrap(),
+        client,
         phone: Identity::new(&phone_secrets).unwrap(),
         mac_secrets,
         mock,
@@ -426,7 +515,7 @@ fn pairing_signs_only_a_transcript_that_binds_this_phone() {
     assert!(inner.approved);
     assert_eq!(
         inner.claim_auth.as_deref(),
-        Some(world.phone.root_public.as_str())
+        world.phone.root_public.as_deref()
     );
     drop(inner);
 
@@ -524,4 +613,234 @@ fn resuming_a_finished_transfer_is_a_no_op_and_a_dead_one_is_an_error() {
         world.client.resume(id, path, None),
         Err(ClientError::Invalid { .. })
     ));
+}
+
+fn deliver(world: &World, plain: &[u8], name: &str, mime: &str) -> String {
+    let id = "0123456789abcdef0123456789abcdef";
+    let key = [3u8; 32];
+    let manifest = seal::Manifest {
+        name: name.into(),
+        mime: mime.into(),
+        size: plain.len() as u64,
+        sha256: digest(plain),
+    };
+    let envelope = seal::seal_envelope(
+        seal::Header {
+            id,
+            pair: PAIR,
+            from: &world.mock.mac.id,
+            to: &world.phone.id,
+            created: 1_700_000_000_000,
+        },
+        &manifest,
+        &world.phone.agreement_key,
+        &seal::Random {
+            file_key: key,
+            eph_secret: [4; 32],
+            wrap_nonce: [5; 24],
+            manifest_nonce: [6; 24],
+        },
+    )
+    .unwrap();
+    let payload = envelope.encode();
+    let chunks = plain
+        .chunks(seal::CHUNK)
+        .map(<[u8]>::to_vec)
+        .chain(plain.is_empty().then(Vec::new))
+        .enumerate()
+        .map(|(i, part)| seal::seal_chunk(&key, id, i as u32, envelope.chunks, &part).unwrap())
+        .collect();
+    let mut inner = world.mock.inner.lock().unwrap();
+    inner.incoming = Some(json!({
+        "id": id, "pair": PAIR, "sender": world.mock.mac.id, "receiver": world.phone.id,
+        "signature": device::sign(&world.mock.mac.device, &device::seal_message(&payload)),
+        "payload": payload, "bytes": envelope.bytes, "chunks": envelope.chunks, "state": "ready",
+    }));
+    inner.incoming_chunks = chunks;
+    id.into()
+}
+
+#[test]
+fn links_and_clipboard_text_travel_as_their_own_kind() {
+    let world = world(|_| {}, false);
+    world
+        .client
+        .send_link(PAIR.into(), " https://example.com/a?b=1 ".into())
+        .unwrap();
+    let (_, manifest, plain) = open_all(&world);
+    assert_eq!(manifest.mime, content::LINK_MIME);
+    assert_eq!(manifest.name, "example.com.url");
+    assert_eq!(plain, b"https://example.com/a?b=1");
+
+    world
+        .client
+        .send_clipboard(PAIR.into(), "héllo\nworld".into())
+        .unwrap();
+    let (_, manifest, plain) = open_all(&world);
+    assert_eq!(manifest.mime, content::CLIPBOARD_MIME);
+    assert_eq!(plain, "héllo\nworld".as_bytes());
+
+    for bad in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://a b",
+        "",
+    ] {
+        assert!(matches!(
+            world.client.send_link(PAIR.into(), bad.into()),
+            Err(ClientError::Invalid { .. })
+        ));
+    }
+    assert!(
+        world
+            .client
+            .send_clipboard(PAIR.into(), String::new())
+            .is_err()
+    );
+    assert!(
+        world
+            .client
+            .send_clipboard(PAIR.into(), "x".repeat(content::MAX_CLIPBOARD + 1))
+            .is_err()
+    );
+}
+
+#[test]
+fn the_mac_side_of_a_pairing_names_the_phone_as_its_peer() {
+    let world = world(|_| {}, false);
+    let good = transcript(&world.mock, CAPABILITY);
+    let parsed: PairInfo = serde_json::from_value(info(&world.mock, &good, true)).unwrap();
+    let as_mac = verify(&parsed, &world.mock.mac).unwrap();
+    assert_eq!(as_mac.peer, world.phone.id);
+    assert_eq!(as_mac.peer_agree, world.phone.agreement_key);
+    let as_phone = verify(&parsed, &world.phone).unwrap();
+    assert_eq!(as_phone.peer, world.mock.mac.id);
+    let stranger = Identity::new(&generate_secrets()).unwrap();
+    assert!(verify(&parsed, &stranger).is_none());
+}
+
+#[test]
+fn a_file_from_the_mac_is_verified_saved_and_acknowledged() {
+    let world = world(|_| {}, false);
+    let plain: Vec<u8> = (0..seal::CHUNK + 99).map(|i| (i % 251) as u8).collect();
+    let id = deliver(&world, &plain, "../dir/report.pdf", "application/pdf");
+    let listed = world.client.inbox().unwrap();
+    assert_eq!(
+        (listed.len(), listed[0].kind.as_str(), listed[0].size),
+        (1, "file", plain.len() as u64)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().to_string_lossy().into_owned();
+    let got = world.client.receive(id.clone(), dest.clone()).unwrap();
+    assert_eq!(got.name, "report.pdf");
+    assert_eq!(std::fs::read(got.path.unwrap()).unwrap(), plain);
+    assert_eq!(
+        world.mock.inner.lock().unwrap().receipts,
+        vec![(id.clone(), true)]
+    );
+    let again = world.client.receive(id, dest).unwrap();
+    assert!(again.path.unwrap().ends_with("report (1).pdf"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn received_links_and_clipboard_text_are_returned_not_saved() {
+    let world = world(|_| {}, false);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().to_string_lossy().into_owned();
+    let id = deliver(
+        &world,
+        b"https://example.com/x",
+        "x.url",
+        content::LINK_MIME,
+    );
+    let got = world.client.receive(id, dest.clone()).unwrap();
+    assert_eq!(
+        (got.kind.as_str(), got.text.as_deref(), got.path),
+        ("link", Some("https://example.com/x"), None)
+    );
+    let id = deliver(
+        &world,
+        "copied".as_bytes(),
+        "clipboard.txt",
+        content::CLIPBOARD_MIME,
+    );
+    let got = world.client.receive(id, dest).unwrap();
+    assert_eq!(
+        (got.kind.as_str(), got.text.as_deref()),
+        ("clipboard", Some("copied"))
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let id = deliver(&world, b"javascript:alert(1)", "x.url", content::LINK_MIME);
+    assert!(
+        world
+            .client
+            .receive(id.clone(), "/tmp/unspool-never".into())
+            .is_err()
+    );
+    assert_eq!(
+        world.mock.inner.lock().unwrap().receipts.last(),
+        Some(&(id, false))
+    );
+}
+
+#[test]
+fn damaged_or_forged_transfers_from_the_mac_are_rejected_without_saving() {
+    let world = world(|_| {}, false);
+    let plain = vec![7u8; seal::CHUNK + 5];
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().to_string_lossy().into_owned();
+
+    let id = deliver(&world, &plain, "a.bin", "application/octet-stream");
+    world.mock.inner.lock().unwrap().incoming_chunks[1][3] ^= 1;
+    assert!(world.client.receive(id.clone(), dest.clone()).is_err());
+    assert_eq!(
+        world.mock.inner.lock().unwrap().receipts.last(),
+        Some(&(id, false))
+    );
+
+    let id = deliver(&world, &plain, "a.bin", "application/octet-stream");
+    world.mock.inner.lock().unwrap().incoming.as_mut().unwrap()["signature"] =
+        json!("00".repeat(64));
+    assert!(world.client.receive(id.clone(), dest.clone()).is_err());
+    assert_eq!(
+        world.mock.inner.lock().unwrap().receipts.last(),
+        Some(&(id, false))
+    );
+
+    let id = deliver(&world, &plain, "a.bin", "application/octet-stream");
+    world.mock.inner.lock().unwrap().incoming.as_mut().unwrap()["sender"] = json!("ee".repeat(32));
+    assert!(world.client.receive(id, dest).is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(world.client.inbox().unwrap().is_empty());
+}
+
+fn push(world: &World, path: &str) -> Result<bool, ClientError> {
+    let address = world
+        .mock
+        .origin
+        .trim_start_matches("http://")
+        .parse()
+        .unwrap();
+    let sealed = world.client.seal(PAIR, path, None, None).unwrap();
+    let key = crate::send::randoms(&world.phone.agree, &sealed.id).file_key;
+    crate::lan::push(address, &sealed, path, &key, &None)
+}
+
+#[test]
+fn a_nearby_mac_receives_chunks_in_order_and_proves_it_with_a_signed_receipt() {
+    let world = world(|_| {}, false);
+    let (_dir, path, _) = file(2 * seal::CHUNK + 1);
+    assert!(push(&world, &path).unwrap());
+    assert_eq!(world.mock.inner.lock().unwrap().lan_chunks, vec![0, 1, 2]);
+
+    world.mock.inner.lock().unwrap().lan = Lan::Forge;
+    assert!(matches!(
+        push(&world, &path),
+        Err(ClientError::Invalid { .. })
+    ));
+    world.mock.inner.lock().unwrap().lan = Lan::Decline;
+    assert!(!push(&world, &path).unwrap());
 }

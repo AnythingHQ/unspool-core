@@ -1,8 +1,11 @@
 mod client;
 mod http;
 mod identity;
+mod lan;
 mod pairing;
+mod receive;
 mod send;
+pub mod session;
 
 pub use client::Client;
 pub use identity::generate;

@@ -6,104 +6,185 @@ use std::{
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::{fs::File, io::AsyncWriteExt};
 use unspool_proto::{
-    device,
+    content::{self, Kind},
     seal::{self, Envelope, Manifest},
 };
 
 use crate::{
     api::{Api, TransferInfo, status_of},
     pair::Peer,
+    rules::{Decision, Rules},
     store::Identity,
+    system,
 };
 
 pub enum Outcome {
     Delivered(Delivered),
     Rejected(String),
+    Held(String, Manifest),
     Gone,
 }
 
+#[derive(Debug)]
 pub struct Delivered {
-    pub path: PathBuf,
+    pub kind: Kind,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub text: Option<String>,
 }
 
-enum Streamed {
-    Done,
-    Bad(&'static str),
-    Gone,
+pub struct Opened {
+    pub envelope: Envelope,
+    pub file_key: [u8; 32],
+    pub manifest: Manifest,
 }
 
-const MAX_NAME_BYTES: usize = 200;
+pub fn open(
+    me: &Identity,
+    peer: &Peer,
+    id: &str,
+    payload: &str,
+    signature: &str,
+    shape: (u64, u32),
+) -> Result<Opened, &'static str> {
+    let accepted = seal::accept(
+        payload,
+        signature,
+        &peer.phone_key,
+        seal::Route {
+            pair: &peer.pair,
+            from: &peer.phone,
+            to: &me.id,
+        },
+        &me.agree_secret,
+    )
+    .map_err(seal::Refusal::reason)?;
+    let envelope = accepted.envelope;
+    if envelope.id != id || (envelope.bytes, envelope.chunks) != shape {
+        return Err("the envelope does not match the transfer");
+    }
+    Ok(Opened {
+        envelope,
+        file_key: accepted.file_key,
+        manifest: accepted.manifest,
+    })
+}
 
-pub fn sanitize(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned: String = base
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
+pub struct Sink {
+    manifest: Manifest,
+    kind: Kind,
+    part: Option<(PathBuf, File)>,
+    buffer: Vec<u8>,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl Sink {
+    pub async fn create(dest: &Path, id: &str, manifest: &Manifest) -> Result<Self> {
+        let kind = Kind::of(&manifest.mime);
+        let part = if kind == Kind::File {
+            tokio::fs::create_dir_all(dest)
+                .await
+                .with_context(|| format!("cannot create {}", dest.display()))?;
+            let path = dest.join(format!(".unspool-{id}.part"));
+            let file = File::create(&path)
+                .await
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            Some((path, file))
+        } else {
+            None
+        };
+        Ok(Self {
+            manifest: manifest.clone(),
+            kind,
+            part,
+            buffer: Vec::new(),
+            hasher: Sha256::new(),
+            written: 0,
         })
-        .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim_end_matches('.');
-    let mut end = trimmed.len().min(MAX_NAME_BYTES);
-    while !trimmed.is_char_boundary(end) {
-        end -= 1;
     }
-    let name = trimmed[..end].trim();
-    if name.is_empty() {
-        "file".to_owned()
-    } else {
-        name.to_owned()
-    }
-}
 
-fn numbered(name: &str, n: u32) -> String {
-    if n == 0 {
-        return name.to_owned();
+    pub async fn write(&mut self, plain: &[u8]) -> Result<()> {
+        self.hasher.update(plain);
+        self.written += plain.len() as u64;
+        match &mut self.part {
+            Some((_, file)) => file.write_all(plain).await?,
+            None => self.buffer.extend_from_slice(plain),
+        }
+        Ok(())
     }
-    match name.rfind('.').filter(|dot| *dot > 0) {
-        Some(dot) => format!("{} ({n}){}", &name[..dot], &name[dot..]),
-        None => format!("{name} ({n})"),
-    }
-}
 
-fn place(part: &Path, dest: &Path, name: &str) -> Result<PathBuf> {
-    for n in 0..10_000 {
-        let candidate = dest.join(numbered(name, n));
-        match std::fs::hard_link(part, &candidate) {
-            Ok(()) => {
-                std::fs::remove_file(part)?;
-                return Ok(candidate);
+    pub async fn abort(self) {
+        if let Some((path, _)) = self.part {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+
+    pub async fn finish(mut self, dest: &Path) -> Result<Result<Delivered, &'static str>> {
+        if let Some((_, file)) = &mut self.part {
+            file.sync_all().await?;
+        }
+        let flaw = if self.written != self.manifest.size {
+            Some("the file size does not match its manifest")
+        } else if hex::encode(self.hasher.clone().finalize()) != self.manifest.sha256 {
+            Some("the file hash does not match its manifest")
+        } else {
+            None
+        };
+        if let Some(flaw) = flaw {
+            self.abort().await;
+            return Ok(Err(flaw));
+        }
+        let name = content::sanitize(&self.manifest.name);
+        let delivered = match self.part.take() {
+            Some((part, file)) => {
+                drop(file);
+                let placed = place(&part, dest, &name);
+                let _ = tokio::fs::remove_file(&part).await;
+                let path = placed?;
+                system::quarantine(&path).await;
+                Delivered {
+                    kind: self.kind,
+                    name,
+                    path: Some(path),
+                    text: None,
+                }
             }
+            None => {
+                let text = match self.kind {
+                    Kind::Link => String::from_utf8(self.buffer)
+                        .ok()
+                        .and_then(|text| content::link(&text)),
+                    _ => content::clipboard(&self.buffer),
+                };
+                let Some(text) = text else {
+                    return Ok(Err("the content is not valid for its type"));
+                };
+                Delivered {
+                    kind: self.kind,
+                    name,
+                    path: None,
+                    text: Some(text),
+                }
+            }
+        };
+        Ok(Ok(delivered))
+    }
+}
+
+pub fn place(part: &Path, dest: &Path, name: &str) -> Result<PathBuf> {
+    for n in 0..10_000 {
+        let candidate = dest.join(content::numbered(name, n));
+        match std::fs::hard_link(part, &candidate) {
+            Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error.into()),
         }
     }
     anyhow::bail!("too many files share the name {name}")
 }
-
-#[cfg(target_os = "macos")]
-async fn quarantine(path: &Path) {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let _ = tokio::process::Command::new("/usr/bin/xattr")
-        .args([
-            "-w",
-            "com.apple.quarantine",
-            &format!("0081;{stamp:x};Unspool;"),
-        ])
-        .arg(path)
-        .status()
-        .await;
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn quarantine(_: &Path) {}
 
 async fn chunk(api: &Api, id: &str, index: u32) -> Result<Option<Vec<u8>>> {
     let mut delay = Duration::from_millis(500);
@@ -121,41 +202,53 @@ async fn chunk(api: &Api, id: &str, index: u32) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-async fn stream(
-    api: &Api,
-    envelope: &Envelope,
-    file_key: &[u8; 32],
-    manifest: &Manifest,
-    part: &Path,
-) -> Result<Streamed> {
-    let mut file = tokio::fs::File::create(part)
-        .await
-        .with_context(|| format!("cannot write {}", part.display()))?;
-    let mut hasher = Sha256::new();
-    let mut written = 0u64;
+enum Streamed {
+    Done(Delivered),
+    Bad(&'static str),
+    Gone,
+}
+
+async fn stream(api: &Api, opened: &Opened, dest: &Path) -> Result<Streamed> {
+    let envelope = &opened.envelope;
+    let mut sink = Sink::create(dest, &envelope.id, &opened.manifest).await?;
     for index in 0..envelope.chunks {
-        let Some(sealed) = chunk(api, &envelope.id, index).await? else {
-            return Ok(Streamed::Gone);
-        };
-        if seal::chunk_len(envelope.bytes, envelope.chunks, index) != Some(sealed.len() as u64) {
-            return Ok(Streamed::Bad("a chunk has the wrong size"));
+        let step = async {
+            let Some(sealed) = chunk(api, &envelope.id, index).await? else {
+                return Ok(Some(Streamed::Gone));
+            };
+            if seal::chunk_len(envelope.bytes, envelope.chunks, index) != Some(sealed.len() as u64)
+            {
+                return Ok(Some(Streamed::Bad("a chunk has the wrong size")));
+            }
+            let Some(plain) = seal::open_chunk(
+                &opened.file_key,
+                &envelope.id,
+                index,
+                envelope.chunks,
+                &sealed,
+            ) else {
+                return Ok(Some(Streamed::Bad("a chunk failed authentication")));
+            };
+            sink.write(&plain).await?;
+            Ok::<_, anyhow::Error>(None)
         }
-        let Some(plain) = seal::open_chunk(file_key, &envelope.id, index, envelope.chunks, &sealed)
-        else {
-            return Ok(Streamed::Bad("a chunk failed authentication"));
-        };
-        hasher.update(&plain);
-        written += plain.len() as u64;
-        file.write_all(&plain).await?;
+        .await;
+        match step {
+            Ok(None) => {}
+            Ok(Some(stop)) => {
+                sink.abort().await;
+                return Ok(stop);
+            }
+            Err(error) => {
+                sink.abort().await;
+                return Err(error);
+            }
+        }
     }
-    file.sync_all().await?;
-    if written != manifest.size {
-        return Ok(Streamed::Bad("the file size does not match its manifest"));
-    }
-    if hex::encode(hasher.finalize()) != manifest.sha256 {
-        return Ok(Streamed::Bad("the file hash does not match its manifest"));
-    }
-    Ok(Streamed::Done)
+    Ok(match sink.finish(dest).await? {
+        Ok(delivered) => Streamed::Done(delivered),
+        Err(why) => Streamed::Bad(why),
+    })
 }
 
 pub async fn fetch(
@@ -164,91 +257,41 @@ pub async fn fetch(
     peer: &Peer,
     transfer: &TransferInfo,
     dest: &Path,
+    rules: &Rules,
+    forced: bool,
 ) -> Result<Outcome> {
     let reject = |why: &str| Ok(Outcome::Rejected(why.to_owned()));
     if transfer.pair != peer.pair || transfer.sender != peer.phone || transfer.receiver != me.id {
         return reject("the transfer does not belong to this pairing");
     }
-    if !device::verify(
-        &peer.phone_key,
-        &device::seal_message(&transfer.payload),
+    let opened = match open(
+        me,
+        peer,
+        &transfer.id,
+        &transfer.payload,
         &transfer.signature,
+        (transfer.bytes, transfer.chunks),
     ) {
-        return reject("the sender's signature is invalid");
+        Ok(opened) => opened,
+        Err(why) => return reject(why),
+    };
+    match rules.decide(&opened.manifest, forced) {
+        Decision::Reject(why) => return reject(&why),
+        Decision::Hold(why) => return Ok(Outcome::Held(why, opened.manifest)),
+        Decision::Accept => {}
     }
-    let Some(envelope) = Envelope::decode(&transfer.payload) else {
-        return reject("the envelope is malformed");
-    };
-    let route = seal::Route {
-        pair: &peer.pair,
-        from: &peer.phone,
-        to: &me.id,
-    };
-    if envelope.id != transfer.id
-        || envelope.bytes != transfer.bytes
-        || envelope.chunks != transfer.chunks
-        || !envelope.matches(route, envelope.created)
-    {
-        return reject("the envelope does not match the transfer");
-    }
-    let Some((file_key, manifest)) = envelope.open(&me.agree_secret) else {
-        return reject("the envelope cannot be opened with this device's key");
-    };
-    tokio::fs::create_dir_all(dest)
-        .await
-        .with_context(|| format!("cannot create {}", dest.display()))?;
-    let part = dest.join(format!(".unspool-{}.part", transfer.id));
-    let streamed = stream(api, &envelope, &file_key, &manifest, &part).await;
-    let outcome = match streamed {
-        Ok(Streamed::Done) => {
-            let path = place(&part, dest, &sanitize(&manifest.name))?;
-            quarantine(&path).await;
-            Ok(Outcome::Delivered(Delivered { path }))
-        }
-        Ok(Streamed::Bad(why)) => reject(why),
-        Ok(Streamed::Gone) => Ok(Outcome::Gone),
-        Err(error) => Err(error),
-    };
-    let _ = tokio::fs::remove_file(&part).await;
-    outcome
+    Ok(match stream(api, &opened, dest).await? {
+        Streamed::Done(delivered) => Outcome::Delivered(delivered),
+        Streamed::Bad(why) => Outcome::Rejected(why.to_owned()),
+        Streamed::Gone => Outcome::Gone,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use unspool_proto::device;
+
     use super::*;
-
-    #[test]
-    fn names_cannot_escape_or_hide() {
-        for (input, expected) in [
-            ("photo.heic", "photo.heic"),
-            ("../../etc/passwd", "passwd"),
-            ("..\\..\\boot.ini", "boot.ini"),
-            ("/abs/path/file.txt", "file.txt"),
-            (".bashrc", "bashrc"),
-            ("..", "file"),
-            ("", "file"),
-            ("   ", "file"),
-            ("a/b/", "file"),
-            ("re:port?.pdf", "re_port_.pdf"),
-            ("tab\there\0.txt", "tab_here_.txt"),
-            ("trailing.. ", "trailing"),
-            (".unspool-x.part", "unspool-x.part"),
-        ] {
-            assert_eq!(sanitize(input), expected, "{input:?}");
-        }
-        let long = "é".repeat(300);
-        let clean = sanitize(&long);
-        assert!(clean.len() <= MAX_NAME_BYTES && clean.chars().all(|c| c == 'é'));
-    }
-
-    #[test]
-    fn duplicates_are_numbered_before_the_extension() {
-        assert_eq!(numbered("a.txt", 0), "a.txt");
-        assert_eq!(numbered("a.txt", 2), "a (2).txt");
-        assert_eq!(numbered("archive.tar.gz", 1), "archive.tar (1).gz");
-        assert_eq!(numbered("README", 3), "README (3)");
-        assert_eq!(numbered("x", 1), "x (1)");
-    }
 
     #[test]
     fn placing_never_overwrites_an_existing_file() {
@@ -258,7 +301,7 @@ mod tests {
             let part = dir.path().join(".part");
             std::fs::write(&part, content).unwrap();
             place(&part, dir.path(), "a.txt").unwrap();
-            assert!(!part.exists());
+            std::fs::remove_file(&part).unwrap();
         }
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
@@ -434,6 +477,8 @@ mod tests {
                 &world.peer,
                 &sent.transfer,
                 world.dir.path(),
+                &Rules::default(),
+                false,
             )
             .await
             .unwrap()
@@ -472,8 +517,11 @@ mod tests {
             let Outcome::Delivered(done) = receive(&world, &sent).await else {
                 panic!("not delivered");
             };
-            assert_eq!(done.path.file_name().unwrap(), "holiday photo (1).bin");
-            assert_eq!(std::fs::read(&done.path).unwrap(), plain);
+            assert_eq!(
+                done.path.as_ref().unwrap().file_name().unwrap(),
+                "holiday photo (1).bin"
+            );
+            assert_eq!(std::fs::read(done.path.as_ref().unwrap()).unwrap(), plain);
             assert_eq!(
                 std::fs::read_to_string(world.dir.path().join("holiday photo.bin")).unwrap(),
                 "mine"
@@ -489,7 +537,7 @@ mod tests {
                 let Outcome::Delivered(done) = receive(&world, &sent).await else {
                     panic!("not delivered");
                 };
-                assert_eq!(std::fs::read(done.path).unwrap(), plain);
+                assert_eq!(std::fs::read(done.path.unwrap()).unwrap(), plain);
             }
         }
 

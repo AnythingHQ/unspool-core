@@ -21,6 +21,7 @@ pub struct Http {
     pub origin: String,
     pub me: Identity,
     cookie: Mutex<Option<String>>,
+    store: Mutex<Option<std::path::PathBuf>>,
 }
 
 fn network(error: reqwest::Error) -> Error {
@@ -48,7 +49,12 @@ impl Http {
             origin: origin.to_owned(),
             me,
             cookie: Mutex::new(None),
+            store: Mutex::new(None),
         })
+    }
+
+    pub fn remember(&self, path: std::path::PathBuf) {
+        *self.store.lock().unwrap() = Some(path);
     }
 
     fn url(&self, path: &str) -> String {
@@ -119,7 +125,18 @@ impl Http {
         if let Some(cookie) = cookie.as_ref() {
             return Ok(cookie.clone());
         }
+        let store = self.store.lock().unwrap().clone();
+        if let Some(saved) = store
+            .as_deref()
+            .and_then(|path| crate::session::load(path, &self.origin, &self.me.id))
+        {
+            *cookie = Some(saved.clone());
+            return Ok(saved);
+        }
         let fresh = self.login()?;
+        if let Some(path) = store.as_deref() {
+            crate::session::save(path, &self.origin, &self.me.id, &fresh);
+        }
         *cookie = Some(fresh.clone());
         Ok(fresh)
     }
@@ -151,6 +168,9 @@ impl Http {
             let response = request.send().map_err(network)?;
             if response.status().as_u16() == 401 && attempt == 0 {
                 *self.cookie.lock().unwrap() = None;
+                if let Some(path) = self.store.lock().unwrap().as_deref() {
+                    let _ = std::fs::remove_file(path);
+                }
                 continue;
             }
             return Self::checked(response);

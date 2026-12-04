@@ -6,10 +6,10 @@ use crate::{Error, Secrets};
 pub struct Identity {
     pub device: [u8; 32],
     pub agree: [u8; 32],
-    pub root: [u8; 32],
+    pub root: Option<[u8; 32]>,
     pub public_key: String,
     pub agreement_key: String,
-    pub root_public: String,
+    pub root_public: Option<String>,
     pub id: String,
 }
 
@@ -23,15 +23,23 @@ impl Identity {
     pub fn new(secrets: &Secrets) -> Result<Self, Error> {
         let device_secret = key(&secrets.device, "device")?;
         let agree = key(&secrets.agreement, "agreement")?;
-        let root = key(&secrets.root, "root")?;
+        let root = if secrets.root.is_empty() {
+            None
+        } else {
+            Some(key(&secrets.root, "root")?)
+        };
         let public_key = device::public_key(&device_secret)
             .ok_or_else(|| Error::invalid("the device secret is not a valid key"))?;
         Ok(Self {
             id: device::id(&public_key).ok_or_else(|| Error::invalid("bad device key"))?,
             agreement_key: seal::agreement_public(&agree)
                 .ok_or_else(|| Error::invalid("bad agreement key"))?,
-            root_public: nostr::public_key(&root)
-                .ok_or_else(|| Error::invalid("the root secret is not a valid key"))?,
+            root_public: root
+                .map(|root| {
+                    nostr::public_key(&root)
+                        .ok_or_else(|| Error::invalid("the root secret is not a valid key"))
+                })
+                .transpose()?,
             device: device_secret,
             agree,
             root,

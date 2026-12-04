@@ -44,7 +44,10 @@ final class ShareViewController: UIViewController {
             let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
             let outbox = try session.outbox()
             let jobs = try await ShareJob.stage(providers, outbox: outbox, pair: pair)
+            let links = await ShareJob.links(providers)
+            if jobs.isEmpty && links.isEmpty { throw ShareError.nothingToShare }
             let client = try session.client()
+            for link in links { _ = try client.sendLink(pair: pair, url: link) }
             for (index, job) in jobs.enumerated() {
                 try outbox.run(job, client: client) { sent, total in
                     let done = (Double(index) + Double(sent) / Double(max(total, 1))) / Double(jobs.count)

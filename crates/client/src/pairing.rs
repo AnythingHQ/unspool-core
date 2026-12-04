@@ -19,22 +19,32 @@ pub struct PairInfo {
 
 pub struct Verified {
     pub id: String,
-    pub mac: String,
-    pub mac_agree: String,
+    pub peer: String,
+    pub peer_key: String,
+    pub peer_agree: String,
 }
 
-fn binds_me(transcript: &Transcript, me: &Identity) -> bool {
+fn as_phone(transcript: &Transcript, me: &Identity) -> bool {
     transcript.phone == me.id
         && transcript.phone_key == me.public_key
         && transcript.phone_agree == me.agreement_key
-        && transcript.root == me.root_public
+        && me.root_public.as_deref() == Some(transcript.root.as_str())
         && transcript.mac != me.id
         && device::id(&transcript.mac_key).as_deref() == Some(transcript.mac.as_str())
         && seal::valid_agreement_key(&transcript.mac_agree)
 }
 
+fn as_mac(transcript: &Transcript, me: &Identity) -> bool {
+    transcript.mac == me.id
+        && transcript.mac_key == me.public_key
+        && transcript.mac_agree == me.agreement_key
+        && transcript.phone != me.id
+        && device::id(&transcript.phone_key).as_deref() == Some(transcript.phone.as_str())
+        && seal::valid_agreement_key(&transcript.phone_agree)
+}
+
 pub fn acceptable(transcript: &Transcript, invite: &Invite, me: &Identity) -> bool {
-    binds_me(transcript, me)
+    as_phone(transcript, me)
         && transcript.id == invite.id
         && transcript.mac == invite.mac
         && transcript.capability_hash == digest(&invite.capability)
@@ -44,10 +54,11 @@ pub fn verify(info: &PairInfo, me: &Identity) -> Option<Verified> {
     let text = info.transcript.as_deref()?;
     let transcript = Transcript::decode(text)?;
     let message = device::pair_message(text);
+    let phone_side = as_phone(&transcript, me);
     let trusted = info.active
         && !info.revoked
         && transcript.id == info.id
-        && binds_me(&transcript, me)
+        && (phone_side || as_mac(&transcript, me))
         && device::verify(
             &transcript.mac_key,
             &message,
@@ -58,9 +69,21 @@ pub fn verify(info: &PairInfo, me: &Identity) -> Option<Verified> {
             &message,
             info.phone_signature.as_deref()?,
         );
-    trusted.then(|| Verified {
-        id: info.id.clone(),
-        mac: transcript.mac,
-        mac_agree: transcript.mac_agree,
+    trusted.then(|| {
+        let (peer, peer_key, peer_agree) = if phone_side {
+            (transcript.mac, transcript.mac_key, transcript.mac_agree)
+        } else {
+            (
+                transcript.phone,
+                transcript.phone_key,
+                transcript.phone_agree,
+            )
+        };
+        Verified {
+            id: info.id.clone(),
+            peer,
+            peer_key,
+            peer_agree,
+        }
     })
 }

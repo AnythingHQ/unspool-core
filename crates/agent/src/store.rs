@@ -10,6 +10,8 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use unspool_proto::{device, seal};
 
+use crate::rules::Rules;
+
 #[derive(Clone)]
 pub struct Home(PathBuf);
 
@@ -156,6 +158,8 @@ fn check_private(path: &Path) -> Result<()> {
 #[derive(Serialize, Deserialize, Default)]
 pub struct Config {
     pub origin: Option<String>,
+    #[serde(default)]
+    pub rules: Rules,
 }
 
 impl Config {
