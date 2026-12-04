@@ -39,7 +39,7 @@ pub fn device_name() -> String {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn powershell() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("powershell.exe");
     command.args(["-NoProfile", "-NonInteractive", "-Command"]);
@@ -47,7 +47,7 @@ fn powershell() -> tokio::process::Command {
     command
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 const TOAST: &str = r#"[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
