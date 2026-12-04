@@ -34,3 +34,4 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked -p unspool-wasm --target wasm32-unknown-unknown --release
+      - run: ./scripts/bindings.sh

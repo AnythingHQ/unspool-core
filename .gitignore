@@ -2,3 +2,10 @@
 .env
 .env.*
 .DS_Store
+
+/apps/ios/Generated/
+/apps/ios/UnspoolClient.xcframework/
+/apps/ios/Unspool.xcodeproj/
+/apps/android/app/src/main/jniLibs/
+/apps/android/.gradle/
+/apps/android/**/build/

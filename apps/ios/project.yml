@@ -1,0 +1,53 @@
+name: Unspool
+options:
+  bundleIdPrefix: app.unspool
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    DEVELOPMENT_TEAM: ""
+targets:
+  Unspool:
+    type: application
+    platform: iOS
+    sources: [App, Shared, Generated]
+    dependencies:
+      - framework: UnspoolClient.xcframework
+        embed: false
+    entitlements:
+      path: App/Unspool.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.unspool]
+        keychain-access-groups: [$(AppIdentifierPrefix)app.unspool]
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Unspool
+        CFBundleURLTypes:
+          - CFBundleURLSchemes: [unspool]
+        UILaunchScreen: {}
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    sources: [ShareExtension, Shared, Generated]
+    dependencies:
+      - framework: UnspoolClient.xcframework
+        embed: false
+    entitlements:
+      path: ShareExtension/ShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.unspool]
+        keychain-access-groups: [$(AppIdentifierPrefix)app.unspool]
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Unspool
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsFileWithMaxCount: 20
+              NSExtensionActivationSupportsImageWithMaxCount: 20
+              NSExtensionActivationSupportsMovieWithMaxCount: 20

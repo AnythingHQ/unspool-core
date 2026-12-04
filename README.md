@@ -8,6 +8,7 @@ Unspool Core is the Rust control service for browser-to-browser file transfers. 
 | --- | --- |
 | `crates/proto` | `unspool-proto`: the wire protocol with no I/O. Signed message formats, P-256 device signatures, NIP-98 proofs, pairing transcripts, signaling messages, and SDP rules. |
 | `crates/agent` | `unspool-agent`: the Mac receiver. A menu-bar app that holds a signaling connection, collects the mailbox, verifies and decrypts files, and writes them to `~/Downloads/Unspool`. |
+| `crates/client` | `unspool-client`: the phone-side engine. Pairs with a Mac, seals files, and uploads them in resumable chunks. Exposed to Swift and Kotlin through UniFFI. |
 | `crates/control` | `unspool-control`: the HTTP and WebSocket service, PostgreSQL storage, and migrations. |
 | `crates/wasm` | `unspool-wasm`: `wasm-bindgen` exports of `unspool-proto` for the browser app. |
 
@@ -95,6 +96,32 @@ The transfer becomes `ready` when every chunk is stored, and the receiver's open
 Transfers expire after 72 hours whether or not they completed, and the sweeper also removes any chunk directory the database does not know about. Revoking a pairing, removing an account, or cancelling a transfer deletes its chunks immediately. A closed laptop on battery will usually pick files up when it wakes, not while it sleeps.
 
 Chunks are stored on the local filesystem, so a single instance owns the mailbox. Add disk monitoring: the quotas bound each receiver, not the whole volume.
+
+## Phone apps
+
+`crates/client` holds everything a phone does, so the native apps stay thin. It is blocking by design: call it from a background thread.
+
+```
+Client(origin, secrets)          secrets come from generateSecrets() and live in the Keychain or Keystore
+client.pair(invite)              claim the Mac's slot, verify the transcript, sign, wait for the Mac
+client.prepare(pair, path, ...)  seal and create the transfer; returns its id
+client.resume(id, path, progress) upload the missing chunks; safe to repeat and to call after a crash
+client.send(...)                 prepare then resume
+client.status(id), outbox(), cancel(id), pairings()
+```
+
+The phone signs a pairing only if the transcript names its own device key, agreement key, and account key, the invite's capability, and a Mac key that hashes to the Mac's id. Sending uses only pairings whose two signatures verify, and the file is sealed to the agreement key in that signed transcript.
+
+Resume needs no stored key. The file key and the envelope's other random values come from HKDF over the sender's agreement secret and the transfer id, so a killed Share Extension or a Worker retry continues the same transfer from whatever chunks the service already holds. The cost is that someone who obtains the phone's secrets while a transfer is still pending can derive its key. Transfers are deleted on receipt and expire after 72 hours, and such a person already holds the signing key.
+
+Files are streamed one 1 MiB chunk at a time, so memory stays flat inside an iOS extension. Chunk uploads retry with backoff on network errors, 429, and 5xx. A progress callback returning `false` stops the upload and leaves the transfer resumable.
+
+Generate the bindings with `scripts/bindings.sh` (Swift and Kotlin land in `target/bindings`). Native shells:
+
+- `apps/ios`: a SwiftUI app that pairs through an `unspool://pair#…` link (the QR code opens it from the Camera app) and a Share Extension. The extension copies each file into the shared App Group outbox, then sends it. A transfer it cannot finish stays in the outbox and the app finishes it when opened. Run `scripts/xcframework.sh` on a Mac with Xcode to build the static library and project.
+- `apps/android`: a share target for `SEND` and `SEND_MULTIPLE`, with a WorkManager worker that retries on network failure and continues the same transfer. Run `scripts/android.sh` with `cargo-ndk` and the NDK, then build with Gradle.
+
+The Swift code that does not depend on UIKit (`Store`, `Outbox`, `Session`) is exercised on macOS against a live service and the Mac agent. The UIKit share controller, the iOS project, and all Android code have not been built or run in this repository's checks.
 
 ## Mac agent
 
