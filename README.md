@@ -7,6 +7,7 @@ Unspool Core is the Rust control service for browser-to-browser file transfers. 
 | Crate | Responsibility |
 | --- | --- |
 | `crates/proto` | `unspool-proto`: the wire protocol with no I/O. Signed message formats, P-256 device signatures, NIP-98 proofs, pairing transcripts, signaling messages, and SDP rules. |
+| `crates/agent` | `unspool-agent`: the Mac receiver. A menu-bar app that holds a signaling connection, collects the mailbox, verifies and decrypts files, and writes them to `~/Downloads/Unspool`. |
 | `crates/control` | `unspool-control`: the HTTP and WebSocket service, PostgreSQL storage, and migrations. |
 | `crates/wasm` | `unspool-wasm`: `wasm-bindgen` exports of `unspool-proto` for the browser app. |
 
@@ -95,6 +96,31 @@ Transfers expire after 72 hours whether or not they completed, and the sweeper a
 
 Chunks are stored on the local filesystem, so a single instance owns the mailbox. Add disk monitoring: the quotas bound each receiver, not the whole volume.
 
+## Mac agent
+
+`unspool-agent` is the receiving end on a Mac. It keeps a signaling connection open, collects anything waiting in the mailbox on start, on reconnect, and on every `transfer` message, and writes the file to `~/Downloads/Unspool`.
+
+```
+cargo build --release -p unspool-agent
+unspool-agent --server https://unspool.example pair     # prints a QR code and unspool://pair#… invite
+unspool-agent install                                     # launch at login and restart if it exits
+unspool-agent status                                      # lists pairings and whether each verifies
+unspool-agent unpair <pair-id>
+unspool-agent run [--headless]                            # what launchd runs
+```
+
+The menu-bar icon shows the state, the last five files (click to reveal in Finder), an Open Folder shortcut, and a Pause toggle. A notification appears for each file. `--headless` runs without the icon and works on Linux.
+
+Pairing: the agent registers its device and agreement keys, requests a slot, and shows the invite. After the phone claims it, the agent checks that the transcript names its own device key, its own agreement key, the slot's capability hash and expiry, and a phone key that hashes to the phone's id. Only then does it sign. If the service returns anything else it refuses.
+
+Trust is re-derived from the service on every collection and is never cached: a pairing is accepted only if it is active and both signatures verify over the transcript against the keys inside it. The agent accepts transfers only from the paired phone, checks the envelope signature, and checks the route and the manifest, the size, and the SHA-256. It then writes to a hidden `.part` file, hard links it into place so an existing file is never replaced, and sends a signed receipt. A failed check sends a signed rejection and saves nothing. A transfer the sender withdrew is dropped. The receipt is journaled, so a crash between saving and acknowledging never downloads the file twice.
+
+File names are reduced to a single safe component: directories, control characters, and leading dots are removed, long names are cut, and clashes become `name (1).ext`. Saved files carry the macOS quarantine attribute, as downloads do.
+
+State lives in `~/Library/Application Support/Unspool` (override with `UNSPOOL_AGENT_DIR`). `identity.json` holds the device and agreement secrets in a file readable only by its owner, and the agent refuses to start if it is not. Other overrides are `UNSPOOL_SERVER` and `UNSPOOL_DEST`.
+
+The agent cannot wake a sleeping Mac. After the Mac wakes or regains a network it detects the dead connection at the next heartbeat (within about a minute), reconnects, and collects. macOS Power Nap may run it earlier on AC power. Waking a Mac with a closed lid on battery needs Apple Push Notifications, which require a signed app bundle with the push entitlement and an Apple Developer account. That is not part of this crate.
+
 ## TURN fallback
 
 Direct WebRTC fails on carrier-grade NAT, client-isolated Wi-Fi, and some corporate networks. With TURN configured, browsers gather relay candidates, prefer a direct path whenever one works, and relay only when nothing else connects. The relay carries DTLS-encrypted data channel traffic and cannot read file contents. The service verifies that relayed SDP still describes a single data channel.
@@ -138,6 +164,6 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 DATABASE_URL=postgresql://localhost/postgres cargo test --locked --workspace
 ```
 
-The integration tests use `#[sqlx::test]`: each test creates and migrates its own temporary database, so `DATABASE_URL` must name a server where the role can create databases. They cover device login and challenge replay, Nostr proof freshness and body binding, the full pairing and revocation flow, origin checks, rate limiting, live WebSocket signaling, and shutdown. CI runs the same commands against a PostgreSQL service.
+The integration tests use `#[sqlx::test]`: each test creates and migrates its own temporary database, so `DATABASE_URL` must name a server where the role can create databases. They cover device login and challenge replay, Nostr proof freshness and body binding, the full pairing and revocation flow, origin checks, rate limiting, live WebSocket signaling, and shutdown. The agent's tests cover pairing checks, file naming, and the whole receive pipeline against a mock mailbox: tampering, reordering, truncation, forged senders, and withdrawn transfers. CI runs the same commands against a PostgreSQL service.
 
 Live Google recovery requires a configured OAuth client. Direct transfer qualification uses the separate browser app on physical iPhone Safari and Mac Chrome over HTTPS.

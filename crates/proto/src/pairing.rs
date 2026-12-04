@@ -1,4 +1,7 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+
+use crate::is_hex;
 
 pub const SLOT_SECONDS: i64 = 120;
 
@@ -51,6 +54,41 @@ impl Transcript {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Invite {
+    pub v: u8,
+    pub origin: String,
+    pub id: String,
+    pub capability: String,
+    pub mac: String,
+}
+
+impl Invite {
+    pub const VERSION: u8 = 1;
+    const PREFIX: &str = "unspool://pair#";
+
+    pub fn uri(&self) -> String {
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        format!("{}{}", Self::PREFIX, URL_SAFE_NO_PAD.encode(json))
+    }
+
+    pub fn parse(uri: &str) -> Option<Self> {
+        let encoded = uri.trim().strip_prefix(Self::PREFIX)?;
+        if encoded.len() > 1024 {
+            return None;
+        }
+        let invite: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
+        (invite.v == Self::VERSION
+            && is_hex(&invite.id, 16)
+            && is_hex(&invite.capability, 32)
+            && is_hex(&invite.mac, 32)
+            && (invite.origin.starts_with("https://") || invite.origin.starts_with("http://"))
+            && !invite.origin.ends_with('/'))
+        .then_some(invite)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +137,38 @@ mod tests {
         assert_eq!(transcript.key_for("d"), Some("f"));
         assert_eq!(transcript.agreement_for("z"), None);
         assert_eq!(transcript.key_for("z"), None);
+    }
+
+    #[test]
+    fn invites_round_trip_and_reject_anything_malformed() {
+        let invite = Invite {
+            v: Invite::VERSION,
+            origin: "https://unspool.example".into(),
+            id: "ab".repeat(16),
+            capability: "cd".repeat(32),
+            mac: "ef".repeat(32),
+        };
+        assert_eq!(Invite::parse(&invite.uri()), Some(invite.clone()));
+        assert_eq!(
+            Invite::parse(&format!(" {}\n", invite.uri())),
+            Some(invite.clone())
+        );
+        let bad = |change: fn(&mut Invite)| {
+            let mut value = invite.clone();
+            change(&mut value);
+            Invite::parse(&value.uri()).is_none()
+        };
+        assert!(bad(|i| i.v = 2));
+        assert!(bad(|i| i.id = "AB".repeat(16)));
+        assert!(bad(|i| i.capability = "cd".into()));
+        assert!(bad(|i| i.mac = String::new()));
+        assert!(bad(|i| i.origin = "ftp://unspool.example".into()));
+        assert!(bad(|i| i.origin = "https://unspool.example/".into()));
+        assert_eq!(Invite::parse("unspool://pair#"), None);
+        assert_eq!(Invite::parse("https://x"), None);
+        assert_eq!(
+            Invite::parse(&format!("unspool://pair#{}", "A".repeat(2000))),
+            None
+        );
     }
 }

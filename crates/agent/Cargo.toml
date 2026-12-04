@@ -1,0 +1,34 @@
+[package]
+name = "unspool-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "unspool-agent"
+path = "src/main.rs"
+
+[dependencies]
+unspool-proto.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "fs", "signal", "sync", "process"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3.34"
+rand = "0.8"
+qrcode = "0.15.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tao = "0.37.3"
+tray-icon = "0.24.2"
+
+[dev-dependencies]
+axum = "0.8.9"
+tempfile = "3.27.0"
