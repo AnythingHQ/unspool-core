@@ -36,6 +36,68 @@ The database-backed readiness endpoint returns HTTP 204 when the service can rea
 curl --fail --include http://localhost:8080/v1/health
 ```
 
+## Try it end to end on one machine
+
+This walks through a full transfer on a single Mac, using the `unspool` command as a stand-in for the phone. It has been run this way. A real phone needs the native apps, which are not yet built or run (see Phone apps).
+
+You need Rust and PostgreSQL. Use four terminals, all in the repository root.
+
+**1. Start the service.** `UNSPOOL_MAILBOX_DIR` enables the mailbox, which is required for transfers through the service.
+
+```sh
+createdb unspool    # once
+DATABASE_URL=postgresql://localhost/unspool \
+UNSPOOL_MAILBOX_DIR=/tmp/unspool-mailbox \
+cargo run --locked -p unspool-control
+```
+
+Leave it running. In another terminal, `curl --fail --include http://localhost:8080/v1/health` should return HTTP 204.
+
+**2. Build the agent and the command line tool.**
+
+```sh
+cargo build --release -p unspool-agent
+cargo build --release -p unspool-client --features cli
+```
+
+**3. Pair.** The agent prints a QR code and an invite beginning `unspool://pair#`. It waits for the other side, so leave it running and claim the invite from a second terminal. The `UNSPOOL_HOME` directory gives the stand-in phone its own identity.
+
+```sh
+# terminal A
+./target/release/unspool-agent --server http://localhost:8080 pair
+
+# terminal B
+UNSPOOL_HOME=/tmp/fakephone ./target/release/unspool pair 'unspool://pair#…'
+```
+
+Terminal B prints `paired with <your computer>`. Invites expire; if one is rejected, run the agent's `pair` again for a new one.
+
+**4. Send.** Sending works before the receiver is running, because the file waits in the mailbox.
+
+```sh
+echo hello > /tmp/test.txt
+UNSPOOL_HOME=/tmp/fakephone ./target/release/unspool send --no-lan /tmp/test.txt
+```
+
+`--no-lan` forces the path through the service. Leave it off to try the direct path over the local network.
+
+**5. Receive.** Start the agent. It collects anything waiting in the mailbox when it starts, then stays connected for new transfers. Add `--headless` to skip the menu-bar icon.
+
+```sh
+./target/release/unspool-agent --server http://localhost:8080 run
+```
+
+```sh
+ls ~/Downloads/Unspool
+cat ~/Downloads/Unspool/test.txt    # hello
+```
+
+A notification appears for each file. With the agent still running, send another file from terminal B and it arrives within a second or two.
+
+Other things to try: `unspool link https://example.com`, `unspool clip "text"` (clipboard text is held for approval by default, see `unspool-agent pending` and `accept`), and `unspool-agent send <file>` then `unspool receive` to go from the Mac to the stand-in phone.
+
+To start over, stop everything and remove `/tmp/fakephone`, `/tmp/unspool-mailbox`, and the agent's state in `~/Library/Application Support/Unspool`.
+
 ## Configuration
 
 | Variable | Purpose |
