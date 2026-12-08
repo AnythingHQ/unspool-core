@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: unspool-core
+    runtime: rust
+    plan: free
+    region: singapore
+    buildCommand: cargo build --locked --release -p unspool-control
+    startCommand: ./target/release/unspool-control
+    healthCheckPath: /v1/health
+    envVars:
+      - key: RUSTUP_TOOLCHAIN
+        value: "1.100.0"
+      - key: UNSPOOL_BIND
+        value: "0.0.0.0:10000"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: unspool
+          property: connectionString
+      - key: UNSPOOL_ORIGIN
+        sync: false
+      - key: UNSPOOL_SIGNAL_ORIGIN
+        fromService:
+          name: unspool-core
+          type: web
+          envVarKey: RENDER_EXTERNAL_URL
+
+databases:
+  - name: unspool
+    plan: free
+    region: singapore
+    ipAllowList: []
