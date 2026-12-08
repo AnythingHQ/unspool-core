@@ -18,6 +18,46 @@ pub(super) struct Client {
     heartbeat: i64,
 }
 
+const TICKET_PROTOCOL: &str = "unspool-signal-v1";
+const TICKET_PREFIX: &str = "ticket.";
+
+pub(super) async fn issue_ticket(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>> {
+    if app.0.signal_origin.is_none() {
+        return Err(MISSING);
+    }
+    let (_, session) = auth::active_device(&app, &headers).await?;
+    let ticket = random(32);
+    sqlx::query(
+        "INSERT INTO signal_tickets (session_hash, token_hash, expires) VALUES ($1, $2, $3)
+         ON CONFLICT (session_hash) DO UPDATE SET token_hash=EXCLUDED.token_hash, expires=EXCLUDED.expires",
+    )
+    .bind(session)
+    .bind(digest(&ticket))
+    .bind(now() + 30)
+    .execute(&app.0.db)
+    .await?;
+    Ok(Json(json!({"ticket": ticket})))
+}
+
+async fn claim_ticket(app: &App, ticket: &str) -> Result<(String, String)> {
+    if app.0.signal_origin.is_none() || !is_hex(ticket, 32) {
+        return Err(AUTH);
+    }
+    sqlx::query_as::<_, (String, String)>(
+        "DELETE FROM signal_tickets t USING sessions s
+         WHERE t.session_hash=s.token_hash AND t.token_hash=$1 AND t.expires > $2 AND s.expires > $2
+         RETURNING s.device, s.token_hash",
+    )
+    .bind(digest(ticket))
+    .bind(now())
+    .fetch_optional(&app.0.db)
+    .await?
+    .ok_or(AUTH)
+}
+
 pub(super) async fn upgrade(
     State(app): State<App>,
     headers: HeaderMap,
@@ -26,7 +66,25 @@ pub(super) async fn upgrade(
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(&app.0.origin) {
         return Err(AUTH);
     }
-    let (device, token) = auth::active_device(&app, &headers).await?;
+    let protocols = || {
+        headers
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(',').map(str::trim))
+    };
+    let mut tickets = protocols().filter_map(|value| value.strip_prefix(TICKET_PREFIX));
+    let (ws, (device, token)) = if let Some(ticket) = tickets.next() {
+        if tickets.next().is_some() || !protocols().any(|value| value == TICKET_PROTOCOL) {
+            return Err(AUTH);
+        }
+        (
+            ws.protocols([TICKET_PROTOCOL]),
+            claim_ticket(&app, ticket).await?,
+        )
+    } else {
+        (ws, auth::active_device(&app, &headers).await?)
+    };
     Ok(ws
         .max_message_size(24 * 1024)
         .max_frame_size(24 * 1024)

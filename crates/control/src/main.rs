@@ -37,6 +37,7 @@ struct App(Arc<Config>);
 struct Config {
     db: PgPool,
     origin: String,
+    signal_origin: Option<String>,
     stun: Option<String>,
     turn: Option<ice::Turn>,
     mailbox: Option<mailbox::Mailbox>,
@@ -60,6 +61,7 @@ impl Config {
         Self {
             db,
             origin,
+            signal_origin: None,
             stun,
             turn: None,
             mailbox: None,
@@ -216,12 +218,16 @@ async fn access_log(req: Request, next: Next) -> Response {
 }
 
 async fn config(State(app): State<App>) -> Json<serde_json::Value> {
-    Json(json!({
+    let mut config = json!({
         "stun": app.0.stun,
         "turn": app.0.turn.is_some(),
         "mailbox": app.0.mailbox.is_some(),
         "google": app.0.google.is_some()
-    }))
+    });
+    if let Some(origin) = &app.0.signal_origin {
+        config["signal_origin"] = json!(origin);
+    }
+    Json(config)
 }
 
 async fn health(State(app): State<App>) -> Result<StatusCode> {
@@ -242,6 +248,7 @@ async fn expire(app: App) {
         for query in [
             "DELETE FROM challenges WHERE expires < $1",
             "DELETE FROM sessions WHERE expires < $1",
+            "DELETE FROM signal_tickets WHERE expires < $1",
             "DELETE FROM pairs WHERE (NOT active OR revoked) AND expires < $1",
             "DELETE FROM devices d WHERE d.created_at < ($1 - 7200)
              AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.device=d.id)
@@ -318,6 +325,7 @@ fn api(app: &App) -> Router<App> {
         .route("/pairs/revoke-account", post(pairing::revoke_account))
         .route("/pairs/account", post(pairing::list_account))
         .route("/signal", get(signal::upgrade))
+        .route("/signal-ticket", post(signal::issue_ticket))
         .route("/recovery/link", post(recovery::link))
         .route("/recovery/start", post(recovery::start))
         .route("/recovery/callback", get(recovery::callback))
@@ -385,6 +393,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .init();
     let origin = std::env::var("UNSPOOL_ORIGIN").unwrap_or_else(|_| "http://localhost:8080".into());
     validate_origin(&origin)?;
+    let signal_origin = std::env::var("UNSPOOL_SIGNAL_ORIGIN").ok();
+    if let Some(value) = &signal_origin {
+        validate_origin(value)
+            .map_err(|_| "UNSPOOL_SIGNAL_ORIGIN must be an HTTPS origin or HTTP loopback origin")?;
+    }
     let stun = std::env::var("UNSPOOL_STUN").ok();
     if let Some(value) = &stun {
         validate_stun(value)?;
@@ -402,6 +415,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     sqlx::migrate!().run(&db).await?;
     let google = recovery::Google::from_env(&origin)?;
     let mut config = Config::new(db, origin, stun, google, trust_proxy);
+    config.signal_origin = signal_origin;
     config.turn = ice::Turn::from_env()?;
     config.mailbox = mailbox::Mailbox::from_env()?;
     let relay = config.turn.is_some();

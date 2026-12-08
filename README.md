@@ -104,6 +104,7 @@ To start over, stop everything and remove `/tmp/fakephone`, `/tmp/unspool-mailbo
 | --- | --- |
 | `DATABASE_URL` | Required PostgreSQL connection URL. |
 | `UNSPOOL_ORIGIN` | Exact public browser origin. The default is `http://localhost:8080`. Use HTTPS outside loopback. |
+| `UNSPOOL_SIGNAL_ORIGIN` | Optional public origin for a separate signaling socket. The browser exchanges its session cookie for a single-use 30-second ticket before opening the socket on this origin. |
 | `UNSPOOL_BIND` | Listen address. The default is `127.0.0.1:8080`. |
 | `UNSPOOL_WEB` | Optional path to a separate Unspool web build. Defaults to `../../web/dist`. |
 | `UNSPOOL_TRUST_PROXY` | Set to `1` behind a TLS proxy that appends the client address to `X-Forwarded-For`. The last entry is used for rate limiting. Leave unset when clients connect directly, or the header could be spoofed. |

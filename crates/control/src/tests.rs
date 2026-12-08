@@ -43,9 +43,19 @@ impl Harness {
     }
 
     fn build(db: PgPool, origin: &str, relay: bool) -> Self {
+        Self::build_with_signal_origin(db, origin, relay, None)
+    }
+
+    fn build_with_signal_origin(
+        db: PgPool,
+        origin: &str,
+        relay: bool,
+        signal_origin: Option<String>,
+    ) -> Self {
         let stun = relay.then(|| STUN.to_owned());
         let dir = std::env::temp_dir().join(format!("unspool-test-{}", random(8)));
         let mut config = Config::new(db, origin.into(), stun, None, false);
+        config.signal_origin = signal_origin;
         config.mailbox = Some(mailbox::Mailbox::new(dir.clone(), 4 << 20, 6 << 20).unwrap());
         if relay {
             config.turn = Some(ice::Turn::parse(TURN_URLS, TURN_SECRET).unwrap());
@@ -737,10 +747,18 @@ fn startup_configuration_is_validated() {
 }
 
 async fn serve(pool: PgPool, relay: bool) -> (Harness, u16, tokio::task::JoinHandle<()>) {
+    serve_with_signal_origin(pool, relay, None).await
+}
+
+async fn serve_with_signal_origin(
+    pool: PgPool,
+    relay: bool,
+    signal_origin: Option<String>,
+) -> (Harness, u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let origin = format!("http://127.0.0.1:{port}");
-    let harness = Harness::build(pool, &origin, relay);
+    let harness = Harness::build_with_signal_origin(pool, &origin, relay, signal_origin);
     let app = harness.app.clone();
     let router = router(
         app.clone(),
@@ -781,6 +799,61 @@ async fn connect(port: u16, device: &Device) -> Socket {
         .headers_mut()
         .insert(header::COOKIE, device.cookie.parse().unwrap());
     connect_async(request).await.unwrap().0
+}
+
+#[sqlx::test]
+async fn split_host_signaling_needs_an_origin_bound_single_use_ticket(pool: PgPool) {
+    let (harness, port, _server) =
+        serve_with_signal_origin(pool.clone(), false, Some("https://core.example.com".into()))
+            .await;
+    let config = harness.call("GET", "/v1/config").send().await;
+    assert_eq!(config.json["signal_origin"], "https://core.example.com");
+    let route = "/v1/signal-ticket";
+    assert_eq!(
+        harness.call("POST", route).send().await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let device = login(&harness, [10, 0, 2, 1]).await;
+    let issue = || harness.call("POST", route).session(&device).send();
+    let reply = issue().await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let connect = |ticket: String, origin: &str| {
+        let mut request = format!("ws://127.0.0.1:{port}/v1/signal")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("unspool-signal-v1, ticket.{ticket}")
+                .parse()
+                .unwrap(),
+        );
+        connect_async(request)
+    };
+    let ticket = reply.json["ticket"].as_str().unwrap().to_owned();
+    assert!(
+        connect(ticket.clone(), "https://other.example.com")
+            .await
+            .is_err()
+    );
+    let (mut socket, response) = connect(ticket.clone(), harness.origin()).await.unwrap();
+    assert_eq!(
+        response.headers()[header::SEC_WEBSOCKET_PROTOCOL],
+        "unspool-signal-v1"
+    );
+    assert!(connect(ticket, harness.origin()).await.is_err());
+    socket.close(None).await.unwrap();
+
+    let reply = issue().await;
+    let ticket = reply.json["ticket"].as_str().unwrap();
+    sqlx::query("UPDATE signal_tickets SET expires=0 WHERE token_hash=$1")
+        .bind(digest(ticket))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(connect(ticket.into(), harness.origin()).await.is_err());
 }
 
 async fn say(socket: &mut Socket, value: Value) {
